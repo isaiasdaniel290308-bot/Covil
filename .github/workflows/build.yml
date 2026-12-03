@@ -2,6 +2,8 @@ name: Build
 
 on:
   push:
+    branches: ["**"]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -9,28 +11,58 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Testes
         run: cargo test --release
       - name: Compilar
         run: cargo build --release
-      - uses: actions/upload-artifact@v4
+      - name: Preparar arquivo
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/covil.exe dist/Covil.exe
+      - uses: actions/upload-artifact@v6
         with:
           name: Covil-Windows
-          path: target/release/covil.exe
+          path: dist/Covil.exe
 
   linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libgl1-mesa-dev libwayland-dev libwebkit2gtk-4.1-dev libgtk-3-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release
       - run: cargo build --release
-      - uses: actions/upload-artifact@v4
+      - name: Preparar arquivo
+        run: |
+          mkdir -p dist
+          cp target/release/covil dist/Covil-linux-x64
+      - uses: actions/upload-artifact@v6
         with:
           name: Covil-Linux
-          path: target/release/covil
+          path: dist/Covil-linux-x64
+
+  # Ao enviar uma tag "v*" (ex.: v0.1.0), publica a versão na página de Releases.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v3
+        with:
+          name: Covil ${{ github.ref_name }}
+          body_path: .github/release-notes.md
+          files: |
+            dist/Covil.exe
+            dist/Covil-linux-x64
