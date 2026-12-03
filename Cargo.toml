@@ -1,0 +1,50 @@
+[package]
+name = "covil"
+version = "0.1.0"
+edition = "2021"
+description = "Covil: chat, voz e transmissão de tela P2P para jogar com os amigos. Conta 100% local."
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+argon2 = "0.5"
+base64 = "0.22"
+bytes = "1.12.2"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+cpal = "0.15"
+crossbeam-channel = "0.5"
+directories = "5"
+ed25519-dalek = { version = "2.1", features = ["rand_core", "serde"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+egui_extras = { version = "0.31", features = ["image"] }
+hex = "0.4"
+hound = "3.5.1"
+if-addrs = "0.13"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+iroh = { version = "1", default-features = false, features = ["tls-ring", "portmapper"] }
+opus-pure = "0.2.6"
+parking_lot = "0.12"
+postcard = { version = "1", features = ["use-std"] }
+rand = "0.8"
+regex = "1"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "mkv", "mp3", "ogg", "vorbis", "flac", "wav", "pcm"] }
+tao = "0.38"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process", "fs"] }
+ureq = "2"
+wry = "0.58"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_Media"] }
