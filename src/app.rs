@@ -4,8 +4,8 @@ use crate::account::{self, HostedRoom, SavedInvite, Vault};
 use crate::client::{self, ClientHandle, NetCommand, NetEvent, Repaint, Transfer, VoicePacket};
 use crate::host::HostHandle;
 use crate::invite::Invite;
-use crate::piik::Piik;
 use crate::protocol::*;
+use crate::screen::{CaptureSource, ScreenCapturer, StreamPreset, VideoDecoder, VideoPacket};
 use crate::voice::{AudioCmd, VoiceEngine};
 use crossbeam_channel::{Receiver, Sender};
 use eframe::egui::{self, TextureHandle};
@@ -110,10 +110,10 @@ pub enum Modal {
     SharePicker,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StageFocus {
     Mine,
-    Watch(String),
+    Watch(u32),
 }
 
 pub enum LoginStep {
@@ -157,6 +157,8 @@ pub struct App {
     pub voice_pkt_tx: Sender<VoicePacket>,
     pub voice: Option<VoiceEngine>,
     pub voice_pkt_rx: Receiver<VoicePacket>,
+    pub video_pkt_tx: Sender<VideoPacket>,
+    pub video_pkt_rx: Receiver<VideoPacket>,
     pub conn: Option<Conn>,
     pub hosts: HashMap<String, RunningHost>,
     pub host_tx: Sender<(String, Result<HostHandle, String>)>,
@@ -179,25 +181,16 @@ pub struct App {
     pub toasts: Vec<Toast>,
     pub last_typing: Instant,
     pub devices: (Vec<String>, Vec<String>),
-    pub piik: Piik,
-    pub web: crate::piik::WebWindows,
-    pub piik_auto_opened: bool,
-    pub piik_last_posted: Option<String>,
-    pub stage_host: Option<crate::stage::StageView>,
-    pub stage_watch: Option<crate::stage::StageView>,
-    pub stage_req: Vec<(crate::webwin::Kind, String)>,
+    pub capturer: Option<ScreenCapturer>,
+    pub decoder: Option<VideoDecoder>,
+    pub video_tex: Option<(u64, TextureHandle)>,
     pub stage_focus: Option<StageFocus>,
-    pub share_pending: bool,
-    pub share_sources: Option<crate::stage::Sources>,
+    pub stream_preset: StreamPreset,
+    pub share_monitors: Vec<CaptureSource>,
+    pub share_windows: Vec<CaptureSource>,
+    pub share_tab: u8,
     pub stage_frac: f32,
     pub stage_full: bool,
-    pub watch_volume: f32,
-    pub stage_rect_host: Option<egui::Rect>,
-    pub stage_rect_watch: Option<egui::Rect>,
-    pub piik_mode: crate::piik::Mode,
-    pub piik_lan: Option<String>,
-    pub piik_post_link: String,
-    pub piik_post_title: String,
     pub music_input: String,
     pub tools_install: Arc<Mutex<crate::tools::InstallState>>,
     pub applied_theme: Option<crate::theme::Theme>,
@@ -357,6 +350,7 @@ impl App {
         let repaint: Repaint = Arc::new(move || c2.request_repaint());
         let (net_tx, net_rx) = crossbeam_channel::unbounded();
         let (voice_pkt_tx, voice_pkt_rx) = crossbeam_channel::bounded(512);
+        let (video_pkt_tx, video_pkt_rx) = crossbeam_channel::bounded(8);
         let (host_tx, host_rx) = crossbeam_channel::unbounded();
         let (pick_files_tx, pick_files_rx) = crossbeam_channel::unbounded();
         let accounts = account::list_accounts();
@@ -386,6 +380,8 @@ impl App {
             voice_pkt_tx,
             voice: None,
             voice_pkt_rx,
+            video_pkt_tx,
+            video_pkt_rx,
             conn: None,
             hosts: HashMap::new(),
             host_tx,
@@ -409,29 +405,16 @@ impl App {
             toasts: Vec::new(),
             last_typing: Instant::now(),
             devices: (Vec::new(), Vec::new()),
-            piik: Piik::new(),
-            web: Default::default(),
-            piik_auto_opened: false,
-            piik_last_posted: None,
-            stage_host: None,
-            stage_watch: None,
-            stage_req: Vec::new(),
+            capturer: None,
+            decoder: None,
+            video_tex: None,
             stage_focus: None,
-            share_pending: false,
-            share_sources: None,
+            stream_preset: StreamPreset::default(),
+            share_monitors: Vec::new(),
+            share_windows: Vec::new(),
+            share_tab: 0,
             stage_frac: 0.56,
             stage_full: false,
-            watch_volume: 1.0,
-            stage_rect_host: None,
-            stage_rect_watch: None,
-            piik_mode: if std::env::var_os("COVIL_PIIK_LOCAL").is_some() {
-                crate::piik::Mode::Local
-            } else {
-                crate::piik::Mode::PublicLink
-            },
-            piik_lan: None,
-            piik_post_link: String::new(),
-            piik_post_title: String::new(),
             music_input: String::new(),
             tools_install: Arc::new(Mutex::new(crate::tools::InstallState::default())),
             applied_theme: None,
@@ -495,8 +478,6 @@ impl App {
         for (_, h) in self.hosts.drain() {
             h.handle.stop();
         }
-        self.web.close_all();
-        self.piik.stop();
         self.voice = None;
         self.vault = None;
         self.password = None;
@@ -692,6 +673,7 @@ impl App {
             profile,
             self.net_tx.clone(),
             self.voice_pkt_tx.clone(),
+            self.video_pkt_tx.clone(),
             self.repaint.clone(),
         );
         self.conn = Some(Conn {
@@ -713,7 +695,7 @@ impl App {
     }
 
     pub fn disconnect(&mut self) {
-        if self.piik.is_running() || self.stage_host.is_some() {
+        if self.capturer.is_some() {
             self.stop_stream();
         }
         self.close_watch();
@@ -1015,6 +997,11 @@ impl App {
             ServerMsg::Rejected { reason } => c.state = ConnState::Failed(reason),
             ServerMsg::Kicked => c.state = ConnState::Failed("Você foi removido do Covil.".into()),
             ServerMsg::Music(st) => c.music = st,
+            ServerMsg::RequestKeyframe => {
+                if let Some(cap) = &self.capturer {
+                    cap.request_keyframe();
+                }
+            }
         }
         attention
     }
@@ -1077,324 +1064,133 @@ impl App {
         }
     }
 
-    // ---------------- transmissão (Piik em janelas do Covil) ----------------
+    // ---------------- transmissão de tela nativa (Windows GPU + H.264 sobre Iroh) ----------------
 
     fn poll_stream(&mut self) {
-        use crate::stage::StageEvent;
-        #[cfg(debug_assertions)]
-        if let Some(u) = std::env::var_os("COVIL_TEST_WATCH") {
-            let connected = self
-                .conn
-                .as_ref()
-                .is_some_and(|c| c.state == ConnState::Connected);
-            if connected
-                && self.stage_watch.is_none()
-                && self.stage_req.is_empty()
-                && !self.piik_auto_opened
-            {
-                self.piik_auto_opened = true;
-                self.watch_stream(&u.to_string_lossy());
-            }
-        }
-        use crate::webwin::Kind;
-        // Piik pronto → abre o palco invisível do anfitrião (ou a janela antiga).
-        if !self.piik_auto_opened && self.piik.is_running() {
-            let url = self.piik.output.lock().host_url.clone();
-            if let Some(u) = url {
-                self.piik_auto_opened = true;
-                if crate::stage::supported() {
-                    self.stage_req.push((Kind::Host, u));
-                } else {
-                    self.open_host_window(&u);
+        // Encaminha pacotes H.264 recebidos da rede para o decodificador ativo.
+        while let Ok(pkt) = self.video_pkt_rx.try_recv() {
+            if let Some(dec) = &self.decoder {
+                if dec.streamer_id == pkt.from {
+                    let _ = dec.tx.try_send(pkt);
                 }
             }
         }
-        if !self.piik.is_running() && self.stage_host.is_some() {
-            self.stage_host = None;
-            if self.stage_focus == Some(StageFocus::Mine) {
-                self.stage_focus = None;
-            }
+        // Se a janela capturada foi fechada pelo usuário, encerra a transmissão.
+        if self.capturer.as_ref().is_some_and(|c| c.is_stopped()) {
+            self.stop_stream();
+            self.toast("A transmissão de tela foi encerrada.");
         }
-        // eventos do palco do anfitrião
-        let evs = self
-            .stage_host
-            .as_mut()
-            .map(|s| s.poll())
-            .unwrap_or_default();
-        for ev in evs {
-            match ev {
-                StageEvent::Status(st) => {
-                    if st.sharing {
-                        if self.share_pending {
-                            self.share_pending = false;
-                            self.share_sources = None;
-                            if matches!(self.modal, Modal::SharePicker) {
-                                self.modal = Modal::None;
-                            }
-                            self.stage_focus = Some(StageFocus::Mine);
-                        }
-                    } else if self.share_pending {
-                        if let Some(h) = &self.stage_host {
-                            h.js("window.__covil&&window.__covil.share()");
-                        }
-                    }
-                }
-                StageEvent::Sources(src) => {
-                    self.share_sources = Some(src);
-                }
-                StageEvent::Invite(link) => {
-                    self.piik_post_link = link.clone();
-                    if self.piik_last_posted.as_deref() != Some(link.as_str()) {
-                        self.post_stream(link);
-                    }
-                }
-            }
-        }
-        if let Some(w) = self.stage_watch.as_mut() {
-            let _ = w.poll();
-        }
-        // transmissão que eu assisto acabou → fecha
-        if let (Some(StageFocus::Watch(url)), Some(c)) = (self.stage_focus.clone(), &self.conn) {
-            let still = c
-                .members
-                .values()
-                .any(|m| m.live.as_ref().is_some_and(|l| l.url == url));
-            let test = cfg!(debug_assertions) && std::env::var_os("COVIL_TEST_WATCH").is_some();
-            if !still && !test && c.state == ConnState::Connected && self.watch_seen_live(&url) {
+        // Se quem estávamos assistindo parou de transmitir ou saiu, fecha o vídeo.
+        if let (Some(StageFocus::Watch(sid)), Some(c)) = (self.stage_focus, &self.conn) {
+            let still = c.members.get(&sid).is_some_and(|m| m.live.is_some());
+            if !still && c.state == ConnState::Connected {
                 self.close_watch();
             }
         }
-        // Link copiado na janela antiga (modo sem palco) → posta no chat.
-        let links: Vec<String> = std::mem::take(&mut *self.web.captured.lock());
-        for link in links {
-            self.piik_post_link = link.clone();
-            if self.piik_last_posted.as_deref() != Some(link.as_str()) {
-                self.post_stream(link);
-            }
-        }
-        let errors: Vec<(String, String)> = std::mem::take(&mut *self.web.errors.lock());
-        for (url, err) in errors {
-            open_url(&url);
-            let hint = if cfg!(windows) {
-                " Para usar a janela interna, instale o \"Microsoft Edge WebView2 Runtime\" (grátis, da Microsoft)."
-            } else {
-                ""
-            };
-            self.toast(format!(
-                "Não consegui abrir a janela interna ({err}). Abri no navegador.{hint}"
-            ));
-        }
     }
 
-    /// Só fecha automaticamente depois de ver a transmissão ao vivo uma vez
-    /// (a mensagem de "ao vivo" chega um instante depois do link).
-    fn watch_seen_live(&self, url: &str) -> bool {
-        self.stage_watch
-            .as_ref()
-            .is_some_and(|w| w.url == url && w.status.w > 0)
-    }
-
-    fn open_host_window(&mut self, url: &str) {
-        if let Err(e) = self
-            .web
-            .open(crate::webwin::Kind::Host, url, self.repaint.clone())
-        {
-            self.toast(format!("{e:#}"));
-            open_url(url);
-        }
-    }
-
-    /// Cria os navegadores embutidos pedidos (precisa da janela do eframe).
-    pub fn build_stages(&mut self, frame: &eframe::Frame) {
-        use crate::webwin::Kind;
-        let reqs = std::mem::take(&mut self.stage_req);
-        for (kind, url) in reqs {
-            let rp = self.repaint.clone();
-            let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || rp());
-            match crate::stage::StageView::open(frame, kind, &url, repaint) {
-                Ok(v) => match kind {
-                    Kind::Host => self.stage_host = Some(v),
-                    Kind::Viewer => {
-                        self.stage_watch = Some(v);
-                        self.stage_focus = Some(StageFocus::Watch(url));
-                    }
-                },
-                Err(e) => {
-                    eprintln!("palco: {e:#}");
-                    match kind {
-                        Kind::Host => {
-                            self.share_pending = false;
-                            if matches!(self.modal, Modal::SharePicker) {
-                                self.modal = Modal::None;
-                            }
-                            self.open_host_window(&url);
-                        }
-                        Kind::Viewer => {
-                            if let Err(e) = self.web.open(Kind::Viewer, &url, self.repaint.clone())
-                            {
-                                self.toast(format!("{e:#} — abrindo no navegador."));
-                                open_url(&url);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Botão "Transmitir tela": liga o Piik escondido e abre o seletor do Covil.
+    /// Abre o seletor nativo de tela/janela do Covil (sem precisar baixar nada).
     pub fn start_share(&mut self) {
-        if self.stage_host.as_ref().is_some_and(|h| h.status.sharing) {
+        if self.capturer.is_some() {
             self.stage_focus = Some(StageFocus::Mine);
             return;
         }
-        let custom = self.vault.as_ref().and_then(|v| v.piik_path.clone());
-        let Some(exe) = self.piik.exe(&custom) else {
-            self.settings_tab = SettingsTab::Stream;
-            self.modal = Modal::Settings;
-            self.toast("Primeiro instale o motor de transmissão (é rapidinho, só uma vez).");
-            return;
-        };
-        if !self.piik.is_running() {
-            self.piik_auto_opened = false;
-            self.piik_last_posted = None;
-            let lan = self.piik_lan.clone();
-            if let Err(e) = self
-                .piik
-                .start(&exe, self.piik_mode, lan, self.repaint.clone())
-            {
-                self.toast(format!("{e:#}"));
-                return;
-            }
-        }
-        self.share_pending = true;
-        self.share_sources = None;
-        if let Some(h) = &self.stage_host {
-            h.js("window.__covil&&window.__covil.share()");
-        }
-        if crate::stage::supported() {
-            self.modal = Modal::SharePicker;
-        }
-    }
-
-    pub fn share_js(&self, code: &str) {
-        if let Some(h) = &self.stage_host {
-            h.js(code);
-        }
-    }
-
-    pub fn cancel_share(&mut self) {
-        let sharing = self.stage_host.as_ref().is_some_and(|h| h.status.sharing);
-        self.share_pending = false;
-        self.share_sources = None;
-        if sharing {
-            self.share_js("window.__covil&&window.__covil.cancel()");
-        } else {
-            self.stop_stream();
-        }
-    }
-
-    pub fn post_stream(&mut self, url: String) {
-        let connected = self
+        if !self
             .conn
             .as_ref()
-            .is_some_and(|c| c.state == ConnState::Connected);
-        if !connected {
-            self.toast("Link da transmissão guardado. Entre num Covil para postar.");
+            .is_some_and(|c| c.state == ConnState::Connected)
+        {
+            self.toast("Entre em um Covil primeiro para transmitir sua tela.");
             return;
         }
-        let name = self
-            .vault
-            .as_ref()
-            .map(|v| v.profile.display_name.clone())
-            .unwrap_or_default();
-        let title = if self.piik_post_title.trim().is_empty() {
-            format!("Tela de {name}")
-        } else {
-            self.piik_post_title.trim().to_string()
+        self.refresh_share_sources();
+        self.modal = Modal::SharePicker;
+    }
+
+    pub fn refresh_share_sources(&mut self) {
+        let (monitors, windows) = crate::screen::list_sources();
+        self.share_monitors = monitors;
+        self.share_windows = windows;
+    }
+
+    /// Inicia a captura nativa da fonte escolhida e anuncia para a sala.
+    pub fn begin_capture(&mut self, source: CaptureSource) {
+        let Some(video_tx) = self.conn.as_ref().map(|c| c.handle.video.clone()) else {
+            self.toast("Conecte-se a um Covil primeiro.");
+            return;
         };
-        self.send(ClientMsg::AnnounceStream {
-            url: url.clone(),
-            title,
-        });
-        self.piik_last_posted = Some(url);
-        self.toast("🔴 Você está ao vivo! A galera vê sua tela na ligação.");
+        if self.capturer.is_some() {
+            self.stop_stream();
+        }
+        let rp = self.repaint.clone();
+        let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || rp());
+        match ScreenCapturer::start(&source, self.stream_preset, video_tx, repaint) {
+            Ok(cap) => {
+                let title = cap.title.clone();
+                let width = cap.width;
+                let height = cap.height;
+                let fps = cap.preset.fps();
+                self.capturer = Some(cap);
+                self.video_tex = None;
+                self.stage_focus = Some(StageFocus::Mine);
+                if matches!(self.modal, Modal::SharePicker) {
+                    self.modal = Modal::None;
+                }
+                self.send(ClientMsg::AnnounceStream {
+                    title,
+                    width,
+                    height,
+                    fps,
+                });
+                self.toast("Você está ao vivo! A galera já pode assistir na ligação.");
+            }
+            Err(e) => {
+                self.toast(format!("Não consegui iniciar a transmissão: {e:#}"));
+            }
+        }
     }
 
     pub fn stop_stream(&mut self) {
-        if let Some(h) = &self.stage_host {
-            h.js("window.__covil&&window.__covil.stop()");
+        let was_live = self.capturer.is_some();
+        if let Some(mut cap) = self.capturer.take() {
+            cap.stop();
         }
-        if self.piik_last_posted.is_some() {
+        if was_live {
             self.send(ClientMsg::EndStream);
         }
-        self.stage_host = None;
         if self.stage_focus == Some(StageFocus::Mine) {
             self.stage_focus = None;
+            self.video_tex = None;
         }
-        self.share_pending = false;
-        self.share_sources = None;
-        self.web.close(crate::webwin::Kind::Host);
-        self.piik.stop();
-        self.piik_last_posted = None;
-        self.piik_auto_opened = false;
     }
 
-    /// Abre a transmissão de um amigo no palco da ligação.
-    pub fn watch_stream(&mut self, url: &str) {
-        // Só para testes locais: assiste a sala de rede local pela porta do próprio PC.
-        #[cfg(debug_assertions)]
-        let rewritten;
-        #[cfg(debug_assertions)]
-        let url = if std::env::var_os("COVIL_PIIK_LOCAL").is_some() {
-            rewritten = regex::Regex::new(r"^https://[^/]+")
-                .unwrap()
-                .replace(url, "http://127.0.0.1:8787")
-                .to_string();
-            rewritten.as_str()
-        } else {
-            url
-        };
-        if self.stage_watch.as_ref().is_some_and(|w| w.url == url) {
-            self.stage_focus = Some(StageFocus::Watch(url.to_string()));
-            return;
-        }
-        if self.piik_last_posted.as_deref() == Some(url) && self.stage_host.is_some() {
+    /// Assiste à transmissão nativa de um amigo no palco da ligação.
+    pub fn watch_stream(&mut self, streamer_id: u32) {
+        if self.conn.as_ref().is_some_and(|c| c.my_id == streamer_id) && self.capturer.is_some() {
             self.stage_focus = Some(StageFocus::Mine);
             return;
         }
-        if crate::piik::needs_system_browser(url) {
-            open_url(url);
-            self.toast("Transmissão de rede local: abri no navegador. Se ele avisar sobre o certificado, confira o código com quem está transmitindo.");
+        if self.decoder.as_ref().is_some_and(|d| d.streamer_id == streamer_id) {
+            self.stage_focus = Some(StageFocus::Watch(streamer_id));
             return;
         }
-        if crate::stage::supported() {
-            self.stage_watch = None;
-            self.stage_req
-                .push((crate::webwin::Kind::Viewer, url.to_string()));
-        } else if let Err(e) = self
-            .web
-            .open(crate::webwin::Kind::Viewer, url, self.repaint.clone())
-        {
-            self.toast(format!("{e:#} — abrindo no navegador."));
-            open_url(url);
-        }
+        let rp = self.repaint.clone();
+        let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || rp());
+        self.decoder = Some(VideoDecoder::spawn(streamer_id, repaint));
+        self.video_tex = None;
+        self.stage_focus = Some(StageFocus::Watch(streamer_id));
+        self.send(ClientMsg::WatchStream {
+            streamer_id: Some(streamer_id),
+        });
     }
 
     pub fn close_watch(&mut self) {
-        self.stage_watch = None;
+        if self.decoder.take().is_some() {
+            self.send(ClientMsg::WatchStream { streamer_id: None });
+        }
         if matches!(self.stage_focus, Some(StageFocus::Watch(_))) {
             self.stage_focus = None;
-        }
-    }
-
-    pub fn set_watch_volume(&mut self, v: f32) {
-        self.watch_volume = v.clamp(0.0, 1.0);
-        if let Some(w) = &self.stage_watch {
-            w.js(&format!(
-                "window.__covil&&window.__covil.volume({})",
-                self.watch_volume
-            ));
+            self.video_tex = None;
         }
     }
 
@@ -1408,13 +1204,9 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.focused = ctx.input(|i| i.focused);
-        crate::stage::pump();
         self.poll();
-        if !self.stage_req.is_empty() {
-            self.build_stages(frame);
-        }
         if let Some(v) = &self.vault {
             if self.applied_theme.as_ref() != Some(&v.theme) {
                 v.theme.apply(ctx);
@@ -1427,8 +1219,8 @@ impl eframe::App for App {
             self.ui_main(ctx);
         }
         let in_voice = self.conn.as_ref().is_some_and(|c| c.in_voice)
-            || self.stage_host.is_some()
-            || self.stage_watch.is_some();
+            || self.capturer.is_some()
+            || self.decoder.is_some();
         ctx.request_repaint_after(match (self.focused, in_voice) {
             (true, true) => Duration::from_millis(80),
             (true, false) => Duration::from_millis(700),
@@ -1439,10 +1231,8 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_now(true);
-        self.stage_host = None;
-        self.stage_watch = None;
-        self.web.close_all();
-        self.piik.stop();
+        self.stop_stream();
+        self.close_watch();
         for (_, h) in self.hosts.drain() {
             h.handle.stop();
         }

@@ -31,6 +31,8 @@ struct Member {
     info: MemberInfo,
     tx: mpsc::UnboundedSender<ServerMsg>,
     conn: Connection,
+    watching: Option<u32>,
+    video_tx: mpsc::Sender<Arc<crate::screen::VideoPacket>>,
 }
 
 struct StoredFile {
@@ -335,6 +337,7 @@ async fn handle_conn(sh: Arc<Shared>, conn: Connection) -> Result<()> {
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
+    let (video_tx, mut video_rx) = mpsc::channel::<Arc<crate::screen::VideoPacket>>(4);
     let welcome = {
         let r = sh.room.lock();
         let mut members: Vec<MemberInfo> =
@@ -360,8 +363,30 @@ async fn handle_conn(sh: Arc<Shared>, conn: Connection) -> Result<()> {
             info,
             tx,
             conn: conn.clone(),
+            watching: None,
+            video_tx,
         },
     );
+
+    // Escritor de vídeo dedicado para este espectador (sem travar chat/voz).
+    let conn_vid_out = conn.clone();
+    let video_writer = tokio::spawn(async move {
+        let mut out: Option<SendStream> = None;
+        while let Some(pkt) = video_rx.recv().await {
+            if out.is_none() {
+                if let Ok(mut s) = conn_vid_out.open_uni().await {
+                    if s.write_all(&[UNI_VIDEO]).await.is_ok() {
+                        out = Some(s);
+                    }
+                }
+            }
+            if let Some(s) = out.as_mut() {
+                if write_video_packet(s, &pkt).await.is_err() {
+                    out = None;
+                }
+            }
+        }
+    });
 
     // Escritor: tudo que for para este membro passa por aqui.
     let writer = tokio::spawn(async move {
@@ -400,14 +425,26 @@ async fn handle_conn(sh: Arc<Shared>, conn: Connection) -> Result<()> {
         }
     });
 
-    // Arquivos enviados por este membro.
+    // Arquivos e vídeo enviados por este membro.
     let sh_f = sh.clone();
     let conn_f = conn.clone();
     let uploads = tokio::spawn(async move {
         while let Ok(mut stream) = conn_f.accept_uni().await {
             let sh_f = sh_f.clone();
             tokio::spawn(async move {
-                let _ = receive_upload(&sh_f, id, &mut stream).await;
+                let mut kind = [0u8; 1];
+                if stream.read_exact(&mut kind).await.is_err() {
+                    return;
+                }
+                match kind[0] {
+                    UNI_FILE => {
+                        let _ = receive_upload(&sh_f, id, &mut stream).await;
+                    }
+                    UNI_VIDEO => {
+                        let _ = receive_video(&sh_f, id, &mut stream).await;
+                    }
+                    _ => {}
+                }
             });
         }
     });
@@ -416,6 +453,7 @@ async fn handle_conn(sh: Arc<Shared>, conn: Connection) -> Result<()> {
 
     voice.abort();
     uploads.abort();
+    video_writer.abort();
     writer.abort();
     if sh.members.lock().remove(&id).is_some() {
         broadcast(&sh, ServerMsg::MemberLeft { id }, None);
@@ -490,6 +528,35 @@ async fn receive_upload(sh: &Shared, id: u32, stream: &mut RecvStream) -> Result
     Ok(())
 }
 
+async fn receive_video(sh: &Shared, id: u32, stream: &mut RecvStream) -> Result<()> {
+    let mut last_kf_req = std::time::Instant::now() - Duration::from_secs(5);
+    loop {
+        let mut pkt = read_video_packet(stream).await?;
+        pkt.from = id;
+        let pkt = Arc::new(pkt);
+        let mut dropped = false;
+        let streamer_tx = {
+            let members = sh.members.lock();
+            for (oid, m) in members.iter() {
+                if *oid != id && m.watching == Some(id) {
+                    if m.video_tx.try_send(pkt.clone()).is_err() {
+                        dropped = true;
+                    }
+                }
+            }
+            if dropped && last_kf_req.elapsed() >= Duration::from_millis(1500) {
+                members.get(&id).map(|m| m.tx.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(tx) = streamer_tx {
+            last_kf_req = std::time::Instant::now();
+            let _ = tx.send(ServerMsg::RequestKeyframe);
+        }
+    }
+}
+
 async fn send_file(sh: Arc<Shared>, conn: Connection, file_id: u64) -> Result<()> {
     let (path, name, size) = {
         let files = sh.files.lock();
@@ -499,6 +566,7 @@ async fn send_file(sh: Arc<Shared>, conn: Connection, file_id: u64) -> Result<()
         (f.path.clone(), f.name.clone(), f.size)
     };
     let mut out = conn.open_uni().await?;
+    out.write_all(&[UNI_FILE]).await?;
     write_frame(
         &mut out,
         &FileHeader {
@@ -584,15 +652,18 @@ async fn reader_loop(
                     },
                 );
             }
-            ClientMsg::AnnounceStream { url, title } => {
-                let url = clean_text(url.trim(), 2000);
-                if !(url.starts_with("https://") || url.starts_with("http://")) {
-                    continue;
-                }
+            ClientMsg::AnnounceStream {
+                title,
+                width,
+                height,
+                fps,
+            } => {
                 let title = clean_text(&title, 200);
                 let live = LiveStream {
-                    url: url.clone(),
                     title: title.clone(),
+                    width,
+                    height,
+                    fps,
                 };
                 update_member(sh, id, |m| m.live = Some(live));
                 push_message(
@@ -607,9 +678,21 @@ async fn reader_loop(
                         edited: false,
                         attachments: vec![],
                         reactions: Default::default(),
-                        kind: MessageKind::Stream { url },
+                        kind: MessageKind::Stream { streamer_id: id },
                     },
                 );
+            }
+            ClientMsg::WatchStream { streamer_id } => {
+                let kf_tx = {
+                    let mut members = sh.members.lock();
+                    if let Some(me) = members.get_mut(&id) {
+                        me.watching = streamer_id;
+                    }
+                    streamer_id.and_then(|sid| members.get(&sid).map(|m| m.tx.clone()))
+                };
+                if let Some(tx) = kf_tx {
+                    let _ = tx.send(ServerMsg::RequestKeyframe);
+                }
             }
             ClientMsg::Edit { id: mid, text } => {
                 let text = clean_text(&text, MAX_TEXT);

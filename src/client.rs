@@ -63,6 +63,7 @@ pub struct VoicePacket {
 pub struct ClientHandle {
     pub cmd: mpsc::UnboundedSender<NetCommand>,
     pub voice: mpsc::UnboundedSender<Vec<u8>>,
+    pub video: mpsc::Sender<crate::screen::VideoPacket>,
 }
 
 impl ClientHandle {
@@ -71,6 +72,7 @@ impl ClientHandle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn connect(
     rt: &tokio::runtime::Handle,
     invite: Invite,
@@ -78,15 +80,17 @@ pub fn connect(
     profile: Profile,
     events: Sender<NetEvent>,
     voice_out: Sender<VoicePacket>,
+    video_out: Sender<crate::screen::VideoPacket>,
     repaint: Repaint,
 ) -> ClientHandle {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (voice_tx, voice_rx) = mpsc::unbounded_channel();
+    let (video_tx, video_rx) = mpsc::channel(4);
     rt.spawn(async move {
         let ev = events.clone();
         let rp = repaint.clone();
         let reason = match run(
-            invite, key, profile, events, voice_out, repaint, cmd_rx, voice_rx,
+            invite, key, profile, events, voice_out, video_out, repaint, cmd_rx, voice_rx, video_rx,
         )
         .await
         {
@@ -99,6 +103,7 @@ pub fn connect(
     ClientHandle {
         cmd: cmd_tx,
         voice: voice_tx,
+        video: video_tx,
     }
 }
 
@@ -131,9 +136,11 @@ async fn run(
     profile: Profile,
     events: Sender<NetEvent>,
     voice_out: Sender<VoicePacket>,
+    video_out: Sender<crate::screen::VideoPacket>,
     repaint: Repaint,
     mut cmd_rx: mpsc::UnboundedReceiver<NetCommand>,
     mut voice_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut video_rx: mpsc::Receiver<crate::screen::VideoPacket>,
 ) -> Result<()> {
     let emit = {
         let events = events.clone();
@@ -218,7 +225,7 @@ async fn run(
         }
     });
 
-    // Downloads (o anfitrião abre um fluxo por arquivo pedido).
+    // Downloads e vídeo recebido (o anfitrião abre fluxos unidirecionais com prefixo UNI_FILE / UNI_VIDEO).
     let pending: Arc<Mutex<HashMap<u64, String>>> = Arc::new(Mutex::new(HashMap::new()));
     let conn_d = conn.clone();
     let pend_d = pending.clone();
@@ -227,11 +234,46 @@ async fn run(
         while let Ok(mut s) = conn_d.accept_uni().await {
             let pend = pend_d.clone();
             let emit = emit_d.clone();
+            let vout = video_out.clone();
             tokio::spawn(async move {
-                if let Err(e) = receive_download(&mut s, pend, emit.clone()).await {
-                    emit(NetEvent::Status(format!("Falha no download: {e:#}")));
+                let mut kind = [0u8; 1];
+                if s.read_exact(&mut kind).await.is_err() {
+                    return;
+                }
+                match kind[0] {
+                    UNI_FILE => {
+                        if let Err(e) = receive_download(&mut s, pend, emit.clone()).await {
+                            emit(NetEvent::Status(format!("Falha no download: {e:#}")));
+                        }
+                    }
+                    UNI_VIDEO => {
+                        while let Ok(pkt) = read_video_packet(&mut s).await {
+                            let _ = vout.try_send(pkt);
+                        }
+                    }
+                    _ => {}
                 }
             });
+        }
+    });
+
+    // Envio de vídeo (quando estamos transmitindo a tela).
+    let conn_vid = conn.clone();
+    let video_send = tokio::spawn(async move {
+        let mut out: Option<iroh::endpoint::SendStream> = None;
+        while let Some(pkt) = video_rx.recv().await {
+            if out.is_none() {
+                if let Ok(mut s) = conn_vid.open_uni().await {
+                    if s.write_all(&[UNI_VIDEO]).await.is_ok() {
+                        out = Some(s);
+                    }
+                }
+            }
+            if let Some(s) = out.as_mut() {
+                if write_video_packet(s, &pkt).await.is_err() {
+                    out = None;
+                }
+            }
         }
     });
 
@@ -285,6 +327,7 @@ async fn run(
         }
     };
     voice_task.abort();
+    video_send.abort();
     downloads.abort();
     reader.abort();
     conn.close(0u32.into(), b"tchau");
@@ -335,6 +378,7 @@ async fn upload(
         None
     };
     let mut out = conn.open_uni().await?;
+    out.write_all(&[UNI_FILE]).await?;
     write_frame(
         &mut out,
         &FileHeader {

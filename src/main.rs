@@ -9,10 +9,9 @@ mod host;
 mod invite;
 mod music;
 mod netutil;
-mod piik;
 mod protocol;
+mod screen;
 mod spotify;
-mod stage;
 #[cfg(test)]
 mod tests;
 mod theme;
@@ -21,11 +20,8 @@ mod views;
 mod views_call;
 mod views_music;
 mod voice;
-mod webwin;
 
 fn main() -> eframe::Result<()> {
-    // `covil --piik-janela ...` = janela de transmissão (processo separado).
-    webwin::maybe_run_from_args();
     let icon = app::icon();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()

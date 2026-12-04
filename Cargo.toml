@@ -1,6 +1,6 @@
 [package]
 name = "covil"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Covil: chat, voz e transmissão de tela P2P para jogar com os amigos. Conta 100% local."
 license = "MIT"
@@ -16,13 +16,14 @@ cpal = "0.15"
 crossbeam-channel = "0.5"
 directories = "5"
 ed25519-dalek = { version = "2.1", features = ["rand_core", "serde"] }
-eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
 egui_extras = { version = "0.31", features = ["image"] }
 hex = "0.4"
 hound = "3.5.1"
 if-addrs = "0.13"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 iroh = { version = "1", default-features = false, features = ["tls-ring", "portmapper"] }
+openh264 = "0.9"
 opus-pure = "0.2.6"
 parking_lot = "0.12"
 postcard = { version = "1", features = ["use-std"] }
@@ -33,10 +34,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "mkv", "mp3", "ogg", "vorbis", "flac", "wav", "pcm"] }
-tao = "0.38"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process", "fs"] }
 ureq = "2"
-wry = "0.58"
+windows-capture = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
@@ -48,6 +48,3 @@ panic = "abort"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_Media"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.19"

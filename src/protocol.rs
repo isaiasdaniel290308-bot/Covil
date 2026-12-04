@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 pub const ALPN: &[u8] = b"covil/2";
 /// Id reservado para o bot de música na sala de voz.
 pub const BOT_ID: u32 = u32::MAX;
@@ -103,8 +103,13 @@ pub struct MemberInfo {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct LiveStream {
-    pub url: String,
     pub title: String,
+    #[serde(default)]
+    pub width: u16,
+    #[serde(default)]
+    pub height: u16,
+    #[serde(default)]
+    pub fps: u8,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -120,9 +125,9 @@ pub struct Attachment {
 pub enum MessageKind {
     Normal,
     System,
-    /// Uma transmissão do Piik foi anunciada.
+    /// Uma transmissão de tela nativa foi anunciada.
     Stream {
-        url: String,
+        streamer_id: u32,
     },
 }
 
@@ -189,10 +194,15 @@ pub enum ClientMsg {
         name: String,
     },
     AnnounceStream {
-        url: String,
         title: String,
+        width: u16,
+        height: u16,
+        fps: u8,
     },
     EndStream,
+    WatchStream {
+        streamer_id: Option<u32>,
+    },
     RequestFile {
         file_id: u64,
     },
@@ -246,6 +256,7 @@ pub enum ServerMsg {
     },
     Kicked,
     Music(MusicState),
+    RequestKeyframe,
     Pong,
 }
 
@@ -359,6 +370,48 @@ pub async fn read_frame<T: for<'de> Deserialize<'de>>(
     let mut buf = vec![0u8; len];
     stream.read_exact(&mut buf).await?;
     Ok(postcard::from_bytes(&buf)?)
+}
+
+pub const UNI_FILE: u8 = b'F';
+pub const UNI_VIDEO: u8 = b'V';
+const MAX_VIDEO_FRAME: usize = 2 * 1024 * 1024;
+
+pub async fn write_video_packet(
+    stream: &mut iroh::endpoint::SendStream,
+    pkt: &crate::screen::VideoPacket,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(pkt.data.len() <= MAX_VIDEO_FRAME, "quadro de vídeo grande demais");
+    let mut hdr = [0u8; 13];
+    hdr[0..4].copy_from_slice(&pkt.from.to_le_bytes());
+    hdr[4] = pkt.keyframe as u8;
+    hdr[5..7].copy_from_slice(&pkt.width.to_le_bytes());
+    hdr[7..9].copy_from_slice(&pkt.height.to_le_bytes());
+    hdr[9..13].copy_from_slice(&(pkt.data.len() as u32).to_le_bytes());
+    stream.write_all(&hdr).await?;
+    stream.write_all(&pkt.data).await?;
+    Ok(())
+}
+
+pub async fn read_video_packet(
+    stream: &mut iroh::endpoint::RecvStream,
+) -> anyhow::Result<crate::screen::VideoPacket> {
+    let mut hdr = [0u8; 13];
+    stream.read_exact(&mut hdr).await?;
+    let from = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let keyframe = hdr[4] != 0;
+    let width = u16::from_le_bytes([hdr[5], hdr[6]]);
+    let height = u16::from_le_bytes([hdr[7], hdr[8]]);
+    let len = u32::from_le_bytes([hdr[9], hdr[10], hdr[11], hdr[12]]) as usize;
+    anyhow::ensure!(len <= MAX_VIDEO_FRAME, "quadro de vídeo grande demais ({len})");
+    let mut data = vec![0u8; len];
+    stream.read_exact(&mut data).await?;
+    Ok(crate::screen::VideoPacket {
+        from,
+        keyframe,
+        width,
+        height,
+        data,
+    })
 }
 
 pub fn now_unix() -> i64 {

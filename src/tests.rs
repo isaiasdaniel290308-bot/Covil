@@ -68,6 +68,7 @@ fn host_and_two_friends() {
 
     let (ea_tx, ea) = crossbeam_channel::unbounded();
     let (va_tx, va) = crossbeam_channel::unbounded::<VoicePacket>();
+    let (vida_tx, _vida) = crossbeam_channel::unbounded();
     let ca = client::connect(
         rt.handle(),
         inv.clone(),
@@ -75,12 +76,14 @@ fn host_and_two_friends() {
         a.profile.clone(),
         ea_tx,
         va_tx,
+        vida_tx,
         rp.clone(),
     );
     wait(&ea, |e| matches!(e, NetEvent::Connected { .. }));
 
     let (eb_tx, eb) = crossbeam_channel::unbounded();
     let (vb_tx, vb) = crossbeam_channel::unbounded::<VoicePacket>();
+    let (vidb_tx, _vidb) = crossbeam_channel::unbounded();
     let cb = client::connect(
         rt.handle(),
         inv.clone(),
@@ -88,6 +91,7 @@ fn host_and_two_friends() {
         b.profile.clone(),
         eb_tx,
         vb_tx,
+        vidb_tx,
         rp.clone(),
     );
     let NetEvent::Connected { members, .. } =
@@ -233,6 +237,7 @@ fn wrong_secret_and_wrong_identity_are_rejected() {
     let inv = local_invite(&host, [6; 16]);
     let (tx, rx) = crossbeam_channel::unbounded();
     let (vtx, _vrx) = crossbeam_channel::unbounded();
+    let (vidtx, _vidrx) = crossbeam_channel::unbounded();
     let _c = client::connect(
         rt.handle(),
         inv,
@@ -240,6 +245,7 @@ fn wrong_secret_and_wrong_identity_are_rejected() {
         v.profile.clone(),
         tx,
         vtx,
+        vidtx,
         rp.clone(),
     );
     let NetEvent::Disconnected(reason) = wait(&rx, |e| matches!(e, NetEvent::Disconnected(_)))
@@ -253,6 +259,7 @@ fn wrong_secret_and_wrong_identity_are_rejected() {
     inv.host_id = invite::public_of(&invite::new_secret());
     let (tx, rx) = crossbeam_channel::unbounded();
     let (vtx, _vrx) = crossbeam_channel::unbounded();
+    let (vidtx, _vidrx) = crossbeam_channel::unbounded();
     let _c = client::connect(
         rt.handle(),
         inv,
@@ -260,6 +267,7 @@ fn wrong_secret_and_wrong_identity_are_rejected() {
         v.profile.clone(),
         tx,
         vtx,
+        vidtx,
         rp,
     );
     let NetEvent::Disconnected(reason) = wait(&rx, |e| matches!(e, NetEvent::Disconnected(_)))
@@ -347,6 +355,7 @@ echo "$dir/abc123-1.m4a"
     let rp: client::Repaint = Arc::new(|| {});
     let (etx, ev) = crossbeam_channel::unbounded();
     let (vtx, voice) = crossbeam_channel::unbounded::<VoicePacket>();
+    let (vidtx, _vidrx) = crossbeam_channel::unbounded();
     let ca = client::connect(
         rt.handle(),
         inv,
@@ -354,6 +363,7 @@ echo "$dir/abc123-1.m4a"
         a.profile.clone(),
         etx,
         vtx,
+        vidtx,
         rp,
     );
     wait(&ev, |e| matches!(e, NetEvent::Connected { .. }));
@@ -425,6 +435,7 @@ fn live_stream_appears_and_ends() {
     let rp: client::Repaint = Arc::new(|| {});
     let (tx, ev) = crossbeam_channel::unbounded();
     let (vtx, _v) = crossbeam_channel::unbounded::<VoicePacket>();
+    let (vidtx, _vid) = crossbeam_channel::unbounded();
     let c = client::connect(
         rt.handle(),
         inv,
@@ -432,23 +443,29 @@ fn live_stream_appears_and_ends() {
         a.profile.clone(),
         tx,
         vtx,
+        vidtx,
         rp,
     );
-    wait(&ev, |e| matches!(e, NetEvent::Connected { .. }));
-    let url = "https://piik.example/r/1#v=abc".to_string();
+    let NetEvent::Connected { your_id, .. } =
+        wait(&ev, |e| matches!(e, NetEvent::Connected { .. }))
+    else {
+        unreachable!()
+    };
     c.cmd
         .send(NetCommand::Msg(ClientMsg::AnnounceStream {
-            url: url.clone(),
             title: "Elden Ring".into(),
+            width: 1280,
+            height: 720,
+            fps: 60,
         }))
         .unwrap();
     wait(&ev, |e| {
         matches!(e, NetEvent::Server(ServerMsg::MemberUpdated(m))
-            if m.live.as_ref().is_some_and(|l| l.url == url && l.title == "Elden Ring"))
+            if m.live.as_ref().is_some_and(|l| l.title == "Elden Ring" && l.fps == 60))
     });
     wait(
         &ev,
-        |e| matches!(e, NetEvent::Server(ServerMsg::Message(m)) if matches!(&m.kind, MessageKind::Stream { url: u } if *u == url)),
+        |e| matches!(e, NetEvent::Server(ServerMsg::Message(m)) if matches!(m.kind, MessageKind::Stream { streamer_id } if streamer_id == your_id)),
     );
     c.cmd.send(NetCommand::Msg(ClientMsg::EndStream)).unwrap();
     wait(

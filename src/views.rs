@@ -32,7 +32,7 @@ pub fn dj_profile() -> Profile {
 }
 
 pub enum Action {
-    Watch(String),
+    Watch(u32),
     React(u64, String, bool),
     Reply(u64),
     Edit(u64, String),
@@ -349,11 +349,11 @@ fn message_ui(
                     );
                 }
                 match &msg.kind {
-                    MessageKind::Stream { url } => {
+                    MessageKind::Stream { streamer_id } => {
                         let live = conn
                             .members
-                            .values()
-                            .any(|m| m.live.as_ref().is_some_and(|l| &l.url == url));
+                            .get(streamer_id)
+                            .is_some_and(|m| m.live.is_some());
                         egui::Frame::NONE
                             .fill(theme.panel())
                             .stroke(Stroke::new(
@@ -372,7 +372,7 @@ fn message_ui(
                                         crate::views_call::live_badge(ui, false);
                                     } else {
                                         ui.label(
-                                            RichText::new("ENCERRADA").small().color(theme.muted()),
+                                            RichText::new("Encerrada").small().color(theme.muted()),
                                         );
                                     }
                                     ui.label(
@@ -384,28 +384,20 @@ fn message_ui(
                                     ui.label(RichText::new(&msg.text).color(theme.muted()));
                                 }
                                 if live {
-                                    ui.add_space(2.0);
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("▶  Assistir na ligação")
-                                                        .font(crate::theme::bold_font(13.5))
-                                                        .color(Color32::WHITE),
-                                                )
-                                                .fill(theme.accent()),
+                                    ui.add_space(4.0);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("▶  Assistir na ligação")
+                                                    .font(crate::theme::bold_font(13.5))
+                                                    .color(Color32::WHITE),
                                             )
-                                            .clicked()
-                                        {
-                                            actions.push(Action::Watch(url.clone()));
-                                        }
-                                        if ui.small_button("🌐 No navegador").clicked() {
-                                            actions.push(Action::Url(url.clone()));
-                                        }
-                                        if ui.small_button("📋 Copiar link").clicked() {
-                                            actions.push(Action::Copy(url.clone()));
-                                        }
-                                    });
+                                            .fill(theme.accent()),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(Action::Watch(*streamer_id));
+                                    }
                                 }
                             });
                     }
@@ -931,7 +923,6 @@ impl App {
             });
 
         self.ui_modals(ctx, &theme);
-        self.place_stages(ctx);
 
         // avisos
         if !self.toasts.is_empty() {
@@ -1291,14 +1282,14 @@ impl App {
 
     pub fn ui_chat_header(&mut self, ui: &mut egui::Ui, theme: &Theme) {
         let mut share = false;
-        let mut watch: Option<String> = None;
+        let mut watch: Option<u32> = None;
         egui::Frame::NONE.fill(theme.background()).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let call_visible = self.call_visible();
             let c = self.conn.as_ref().unwrap();
             let fingerprint = c.fingerprint.clone();
             let hosted = match &c.source { Source::Hosted(k) => Some(k.clone()), _ => None };
-            let other_live = c.members.values().find(|m| m.live.is_some() && m.id != c.my_id).map(|m| (m.profile.display_name.clone(), m.live.clone().unwrap().url));
+            let other_live = c.members.values().find(|m| m.live.is_some() && m.id != c.my_id).map(|m| (m.profile.display_name.clone(), m.id));
             ui.horizontal(|ui| {
                 ui.label(RichText::new("#").font(crate::theme::title_font(20.0)).color(theme.muted()));
                 ui.label(RichText::new("bate-papo").font(crate::theme::title_font(16.0)));
@@ -1306,11 +1297,11 @@ impl App {
                     .on_hover_text("Conexão cifrada (QUIC + TLS 1.3) com o certificado do anfitrião fixado pelo convite. Confira esse código com o anfitrião se quiser ter certeza absoluta.");
                 // aviso de transmissão ao vivo quando a ligação não está aberta
                 if !call_visible {
-                    if let Some((name, url)) = &other_live {
+                    if let Some((name, sid)) = &other_live {
                         ui.add_space(8.0);
                         crate::views_call::live_badge(ui, false);
                         if ui.link(format!("{name} está transmitindo — assistir")).clicked() {
-                            watch = Some(url.clone());
+                            watch = Some(*sid);
                         }
                     }
                 }
@@ -1349,8 +1340,8 @@ impl App {
         if share {
             self.start_share();
         }
-        if let Some(u) = watch {
-            self.watch_stream(&u);
+        if let Some(sid) = watch {
+            self.watch_stream(sid);
         }
     }
 
@@ -1611,7 +1602,7 @@ impl App {
                     }
                 }
                 Action::Url(u) => open_url(&u),
-                Action::Watch(u) => self.watch_stream(&u),
+                Action::Watch(sid) => self.watch_stream(sid),
                 Action::OpenPath(p) => open_folder(&p),
                 Action::Copy(t) => {
                     ctx.copy_text(t);
@@ -1886,9 +1877,6 @@ impl App {
             }
             Modal::SharePicker => {
                 self.ui_share_picker(ctx, theme, &mut open);
-                if !open {
-                    self.cancel_share();
-                }
             }
             Modal::Settings => {
                 egui::Window::new("Configurações")
@@ -2334,102 +2322,26 @@ impl App {
     }
 
     fn settings_stream(&mut self, ui: &mut egui::Ui, theme: &Theme) {
-        use crate::piik::{Mode, Piik, PIIK_VERSION};
-        use crate::webwin::Kind;
-        ui.label(RichText::new("Transmissão de tela").font(crate::theme::title_font(17.0)));
+        use crate::screen::StreamPreset;
+        ui.label(RichText::new("Transmissão de tela nativa").font(crate::theme::title_font(17.0)));
         ui.label(
-            RichText::new("Igual no Discord: clique em 📺 na ligação, escolha a janela do jogo e pronto, sua tela aparece para a galera dentro do Covil. Por baixo, quem faz o trabalho pesado é o Piik (open source, P2P, sem limite de qualidade), mas a tela dele fica escondida.")
+            RichText::new("Captura direta da GPU do Windows + compressão H.264 trafegando pela rede cifrada do Covil. Não precisa baixar Piik nem abrir navegador embutido.")
                 .small()
                 .color(theme.muted()),
         );
-        ui.add_space(6.0);
-        let custom = self.vault.as_ref().unwrap().piik_path.clone();
-        let exe = self.piik.exe(&custom);
-        let inst = self.piik.install.lock().clone();
-        match &exe {
-            Some(_) => {
-                ui.label(
-                    RichText::new(format!("✔ Piik {PIIK_VERSION} pronto"))
-                        .small()
-                        .color(Color32::from_rgb(35, 165, 90)),
-                );
-            }
-            None => {
-                ui.label("Para transmitir, instale o Piik uma vez (só quem transmite precisa; quem assiste não instala nada).");
-            }
+        ui.add_space(10.0);
+        ui.label(RichText::new("Qualidade padrão").strong());
+        ui.add_space(4.0);
+        for preset in StreamPreset::ALL {
+            ui.radio_value(&mut self.stream_preset, preset, preset.label());
         }
+        ui.add_space(12.0);
         ui.horizontal(|ui| {
-            if Piik::can_auto_install() {
-                let label = if exe.is_some() {
-                    format!("🔄 Reinstalar Piik {PIIK_VERSION}")
-                } else {
-                    format!("⬇ Instalar Piik {PIIK_VERSION} (verificado por SHA-256)")
-                };
+            if self.capturer.is_none() {
                 if ui
-                    .add_enabled(!inst.busy, egui::Button::new(label))
-                    .clicked()
-                {
-                    self.piik.start_install(self.repaint.clone());
-                }
-            }
-            if ui
-                .small_button("📁 Escolher piik-app manualmente")
-                .clicked()
-            {
-                if let Some(p) = rfd::FileDialog::new().pick_file() {
-                    self.vault.as_mut().unwrap().piik_path = Some(p.to_string_lossy().to_string());
-                    self.dirty = true;
-                }
-            }
-        });
-        if inst.busy {
-            ui.add(
-                egui::ProgressBar::new(inst.progress)
-                    .desired_width(300.0)
-                    .text(&inst.message),
-            );
-        } else if !inst.message.is_empty() {
-            ui.label(RichText::new(&inst.message).small());
-        }
-        ui.separator();
-
-        let running = self.piik.is_running();
-        ui.add_enabled_ui(!running, |ui| {
-            ui.radio_value(
-                &mut self.piik_mode,
-                Mode::PublicLink,
-                "🌐 Amigos em qualquer lugar (recomendado)",
-            );
-            ui.radio_value(
-                &mut self.piik_mode,
-                Mode::Local,
-                "🏠 Só quem está na mesma casa (abre no navegador deles)",
-            );
-            if self.piik_mode == Mode::Local {
-                let addrs = crate::netutil::local_addrs();
-                egui::ComboBox::from_label("Endereço da rede")
-                    .selected_text(self.piik_lan.clone().unwrap_or_else(|| "Automático".into()))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.piik_lan, None, "Automático");
-                        for (label, ip) in addrs {
-                            ui.selectable_value(
-                                &mut self.piik_lan,
-                                Some(ip.to_string()),
-                                format!("{label} — {ip}"),
-                            );
-                        }
-                    });
-            }
-        });
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            let live = self.stage_host.as_ref().is_some_and(|h| h.status.sharing);
-            if !running {
-                if ui
-                    .add_enabled(
-                        exe.is_some(),
+                    .add(
                         egui::Button::new(
-                            RichText::new("📺  Transmitir agora")
+                            RichText::new("Transmitir tela agora")
                                 .font(crate::theme::bold_font(14.0))
                                 .color(Color32::WHITE),
                         )
@@ -2439,87 +2351,15 @@ impl App {
                 {
                     self.start_share();
                 }
-            } else {
-                if ui
-                    .button(
-                        RichText::new("⏹ Parar transmissão").color(Color32::from_rgb(242, 63, 67)),
-                    )
-                    .clicked()
-                {
-                    self.stop_stream();
-                }
-                if !live && ui.button("Escolher a tela").clicked() {
-                    self.start_share();
-                }
-                let host_url = self.piik.output.lock().host_url.clone();
-                if let Some(u) = host_url {
-                    if self.stage_host.is_none()
-                        && !self.web.is_open(Kind::Host)
-                        && ui.button("🪟 Reabrir janela do Piik").clicked()
-                    {
-                        let _ = self.web.open(Kind::Host, &u, self.repaint.clone());
-                    }
-                }
+            } else if ui
+                .button(
+                    RichText::new("Parar transmissão").color(Color32::from_rgb(242, 63, 67)),
+                )
+                .clicked()
+            {
+                self.stop_stream();
             }
         });
-        if running {
-            ui.add_space(4.0);
-            match &self.piik_last_posted {
-                Some(_) => ui.label(
-                    RichText::new("🔴 Você está ao vivo na ligação.")
-                        .color(Color32::from_rgb(35, 165, 90)),
-                ),
-                None => ui.label(
-                    RichText::new("Preparando… escolha a tela no seletor do Covil.")
-                        .small()
-                        .color(theme.muted()),
-                ),
-            };
-            ui.add(
-                egui::TextEdit::singleline(&mut self.piik_post_title)
-                    .hint_text("Título da transmissão (ex.: Elden Ring co-op)")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.collapsing("Postar um link do Piik manualmente", |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.piik_post_link)
-                        .hint_text("Link do convite da sala do Piik")
-                        .desired_width(f32::INFINITY),
-                );
-                let connected = self
-                    .conn
-                    .as_ref()
-                    .is_some_and(|c| c.state == ConnState::Connected);
-                if ui
-                    .add_enabled(
-                        connected && !self.piik_post_link.trim().is_empty(),
-                        egui::Button::new("📣 Postar no chat"),
-                    )
-                    .clicked()
-                {
-                    let url = self.piik_post_link.trim().to_string();
-                    self.post_stream(url);
-                }
-            });
-        }
-        let lines: Vec<String> = self
-            .piik
-            .output
-            .lock()
-            .lines
-            .iter()
-            .rev()
-            .take(8)
-            .rev()
-            .cloned()
-            .collect();
-        if !lines.is_empty() {
-            ui.collapsing("Detalhes técnicos", |ui| {
-                for l in lines {
-                    ui.label(RichText::new(l).small().monospace());
-                }
-            });
-        }
     }
 
     fn settings_account(&mut self, ui: &mut egui::Ui, theme: &Theme) {

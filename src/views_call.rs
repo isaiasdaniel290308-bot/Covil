@@ -3,7 +3,7 @@
 
 use crate::app::*;
 use crate::protocol::*;
-use crate::stage::preview_bytes;
+use crate::screen::{CaptureSource, SharedFrame, StreamPreset};
 use crate::theme::{bold_font, c as rgb, lerp, title_font, Theme};
 use crate::views::{avatar, dj_profile};
 use eframe::egui::{
@@ -527,7 +527,7 @@ impl App {
         );
 
         let mut join = false;
-        let mut watch: Option<String> = None;
+        let mut watch: Option<u32> = None;
         let mut open_profile: Option<u32> = None;
         let mut open_music = false;
         let in_voice = c.in_voice;
@@ -581,7 +581,7 @@ impl App {
                     });
                     if r.clicked() {
                         match &m.live {
-                            Some(l) if m.id != my_id => watch = Some(l.url.clone()),
+                            Some(_) if m.id != my_id => watch = Some(m.id),
                             _ => open_profile = Some(m.id),
                         }
                     }
@@ -600,11 +600,11 @@ impl App {
                 }
 
                 if !lives.is_empty() {
-                    section(ui, theme, "AO VIVO AGORA");
+                    section(ui, theme, "Ao vivo agora");
                     for m in &lives {
                         let l = m.live.clone().unwrap();
                         let id = format!("live-{}", m.id);
-                        let watching = matches!(&self.stage_focus, Some(StageFocus::Watch(u)) if *u == l.url)
+                        let watching = self.stage_focus == Some(StageFocus::Watch(m.id))
                             || (m.id == my_id && self.stage_focus == Some(StageFocus::Mine));
                         let r = channel_row(ui, theme, &id, watching, 44.0, |ui| {
                             avatar(ui, &mut self.tex, theme, &m.profile, 28.0, false, false);
@@ -618,7 +618,7 @@ impl App {
                             });
                         });
                         if r.on_hover_text("Assistir na ligação").clicked() {
-                            watch = Some(l.url.clone());
+                            watch = Some(m.id);
                         }
                     }
                 }
@@ -627,8 +627,8 @@ impl App {
         if join {
             self.join_voice();
         }
-        if let Some(u) = watch {
-            self.watch_stream(&u);
+        if let Some(sid) = watch {
+            self.watch_stream(sid);
         }
         if let Some(id) = open_profile {
             self.modal = Modal::Profile { id };
@@ -648,7 +648,7 @@ impl App {
             .voice
             .as_ref()
             .and_then(|v| v.status.lock().error.clone());
-        let live = self.stage_host.as_ref().is_some_and(|h| h.status.sharing);
+        let live = self.capturer.is_some();
         let mut leave = false;
         let mut share = false;
         egui::Frame::NONE
@@ -764,28 +764,42 @@ impl App {
         );
         let mut close_focus = false;
         let mut toggle_full = false;
-        let mut new_watch_vol: Option<f32> = None;
         {
             let mut tui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(top)
                     .layout(Layout::left_to_right(Align::Center)),
             );
-            match &self.stage_focus {
+            match self.stage_focus {
                 Some(f) => {
-                    let (who, title) = match f {
-                        StageFocus::Mine => ("Sua tela".to_string(), self.piik_post_title.clone()),
-                        StageFocus::Watch(u) => live_ids
-                            .iter()
-                            .filter_map(|id| c.members.get(id))
-                            .find(|m| m.live.as_ref().is_some_and(|l| &l.url == u))
-                            .map(|m| {
-                                (
-                                    m.profile.display_name.clone(),
-                                    m.live.as_ref().unwrap().title.clone(),
-                                )
+                    let (who, title, spec) = match f {
+                        StageFocus::Mine => {
+                            let (t, sp) = self
+                                .capturer
+                                .as_ref()
+                                .map(|cap| {
+                                    (
+                                        cap.title.clone(),
+                                        format!("{}p • {} FPS", cap.height, cap.preset.fps()),
+                                    )
+                                })
+                                .unwrap_or_default();
+                            ("Sua tela".to_string(), t, sp)
+                        }
+                        StageFocus::Watch(sid) => c
+                            .members
+                            .get(&sid)
+                            .and_then(|m| {
+                                m.live.as_ref().map(|l| {
+                                    let sp = if l.height > 0 && l.fps > 0 {
+                                        format!("{}p • {} FPS", l.height, l.fps)
+                                    } else {
+                                        String::new()
+                                    };
+                                    (m.profile.display_name.clone(), l.title.clone(), sp)
+                                })
                             })
-                            .unwrap_or_else(|| ("Transmissão".into(), String::new())),
+                            .unwrap_or_else(|| ("Transmissão".into(), String::new(), String::new())),
                     };
                     live_badge(&mut tui, false);
                     tui.label(
@@ -793,12 +807,19 @@ impl App {
                             .font(bold_font(14.0))
                             .color(Color32::WHITE),
                     );
+                    if !spec.is_empty() {
+                        tui.label(
+                            RichText::new(spec)
+                                .small()
+                                .color(Color32::from_white_alpha(175)),
+                        );
+                    }
                     if !title.is_empty() {
                         tui.add(
                             egui::Label::new(
                                 RichText::new(title)
                                     .small()
-                                    .color(Color32::from_white_alpha(150)),
+                                    .color(Color32::from_white_alpha(140)),
                             )
                             .truncate(),
                         );
@@ -842,14 +863,6 @@ impl App {
                 {
                     close_focus = true;
                 }
-                if matches!(self.stage_focus, Some(StageFocus::Watch(_))) {
-                    let mut v = self.watch_volume;
-                    let r = ui.add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false));
-                    ui.label(RichText::new("Vol").small().color(Color32::from_white_alpha(180)));
-                    if r.changed() {
-                        new_watch_vol = Some(v);
-                    }
-                }
             });
         }
 
@@ -860,9 +873,7 @@ impl App {
             Pos2::new(stage.right() - 12.0, stage.bottom() - controls_h),
         );
 
-        let mut host_rect = None;
-        let mut watch_rect = None;
-        let mut actions_watch: Option<String> = None;
+        let mut actions_watch: Option<u32> = None;
         let mut open_profile: Option<u32> = None;
         let mut open_music = false;
 
@@ -877,9 +888,9 @@ impl App {
             let Some(m) = c.members.get(&id) else {
                 continue;
             };
-            let focused = match &self.stage_focus {
+            let focused = match self.stage_focus {
                 Some(StageFocus::Mine) => m.id == my_id,
-                Some(StageFocus::Watch(u)) => m.live.as_ref().is_some_and(|l| &l.url == u),
+                Some(StageFocus::Watch(sid)) => m.id == sid,
                 None => false,
             };
             if !focused {
@@ -918,18 +929,59 @@ impl App {
         if let Some(v) = video_area {
             ui.painter()
                 .rect_filled(v, CornerRadius::same(12), Color32::BLACK);
-            let (ready, has_view) = match &self.stage_focus {
-                Some(StageFocus::Mine) => (
-                    self.stage_host.as_ref().is_some_and(|h| h.status.w > 0),
-                    self.stage_host.is_some(),
-                ),
-                Some(StageFocus::Watch(_)) => (
-                    self.stage_watch.as_ref().is_some_and(|h| h.status.w > 0),
-                    self.stage_watch.is_some(),
-                ),
-                None => (false, false),
+            let shared: Option<SharedFrame> = match self.stage_focus {
+                Some(StageFocus::Mine) => self.capturer.as_ref().map(|cap| cap.preview.clone()),
+                Some(StageFocus::Watch(_)) => self.decoder.as_ref().map(|dec| dec.frame.clone()),
+                None => None,
             };
-            if !ready {
+            let mut drew_video = false;
+            if let Some(sf) = shared {
+                let guard = sf.lock();
+                if let Some(f) = guard.as_ref() {
+                    if f.width > 0 && f.height > 0 && f.rgba.len() == f.width * f.height * 4 {
+                        let need_upload = self
+                            .video_tex
+                            .as_ref()
+                            .is_none_or(|(seq, _)| *seq != f.seq);
+                        if need_upload {
+                            let img = egui::ColorImage::from_rgba_unmultiplied(
+                                [f.width, f.height],
+                                &f.rgba,
+                            );
+                            match self.video_tex.as_mut() {
+                                Some((seq, tex)) => {
+                                    tex.set(img, egui::TextureOptions::LINEAR);
+                                    *seq = f.seq;
+                                }
+                                None => {
+                                    let tex = ctx.load_texture(
+                                        "covil-live-video",
+                                        img,
+                                        egui::TextureOptions::LINEAR,
+                                    );
+                                    self.video_tex = Some((f.seq, tex));
+                                }
+                            }
+                        }
+                        if let Some((_, tex)) = &self.video_tex {
+                            let aspect = f.width as f32 / f.height as f32;
+                            let avail_w = (v.width() - 4.0).max(1.0);
+                            let avail_h = (v.height() - 4.0).max(1.0);
+                            let (dw, dh) = if avail_w / avail_h > aspect {
+                                (avail_h * aspect, avail_h)
+                            } else {
+                                (avail_w, avail_w / aspect)
+                            };
+                            let target = Rect::from_center_size(v.center(), Vec2::new(dw, dh));
+                            egui::Image::new(tex)
+                                .corner_radius(CornerRadius::same(10))
+                                .paint_at(ui, target);
+                            drew_video = true;
+                        }
+                    }
+                }
+            }
+            if !drew_video {
                 let t = ui.input(|i| i.time) as f32;
                 for i in 0..3 {
                     let a = ((t * 3.0 - i as f32 * 0.6).sin() * 0.5 + 0.5) * 255.0;
@@ -942,44 +994,13 @@ impl App {
                 ui.painter().text(
                     v.center() + Vec2::new(0.0, 18.0),
                     Align2::CENTER_CENTER,
-                    if has_view {
-                        "Conectando à transmissão…"
-                    } else {
-                        "Abrindo a transmissão…"
-                    },
+                    "Aguardando vídeo…",
                     FontId::proportional(13.0),
                     Color32::from_white_alpha(170),
                 );
-                ctx.request_repaint_after(std::time::Duration::from_millis(50));
-                let slow = match &self.stage_focus {
-                    Some(StageFocus::Watch(u)) => self
-                        .stage_watch
-                        .as_ref()
-                        .filter(|w| w.opened.elapsed().as_secs() > 15)
-                        .map(|_| u.clone()),
-                    _ => None,
-                };
-                if let Some(u) = slow {
-                    let r = Rect::from_center_size(
-                        v.center() + Vec2::new(0.0, 52.0),
-                        Vec2::new(240.0, 30.0),
-                    );
-                    let mut bui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(r)
-                            .layout(Layout::top_down(Align::Center)),
-                    );
-                    if bui.button("Demorando? Abrir no navegador").clicked() {
-                        open_url(&u);
-                    }
+                if self.focused {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(60));
                 }
-            }
-            // a página do Piik fica exatamente aqui (com 6px de respiro)
-            let vr = v.shrink(2.0);
-            match &self.stage_focus {
-                Some(StageFocus::Mine) => host_rect = Some(vr),
-                Some(StageFocus::Watch(_)) => watch_rect = Some(vr),
-                None => {}
             }
         }
 
@@ -1208,7 +1229,7 @@ impl App {
                             )));
                         live_badge(&mut bui, !big);
                         if clicked {
-                            actions_watch = Some(l.url.clone());
+                            actions_watch = Some(m.id);
                         }
                     }
                     Tile::Dj => {
@@ -1303,7 +1324,7 @@ impl App {
             .as_ref()
             .map(|c| (c.muted, c.deafened))
             .unwrap_or_default();
-        let live = self.stage_host.as_ref().is_some_and(|h| h.status.sharing);
+        let live = self.capturer.is_some();
         {
             let mut b = ui.new_child(
                 egui::UiBuilder::new()
@@ -1401,22 +1422,17 @@ impl App {
         }
 
         // aplica
-        self.stage_rect_host = host_rect;
-        self.stage_rect_watch = watch_rect;
-        if let Some(v) = new_watch_vol {
-            self.set_watch_volume(v);
-        }
         if toggle_full {
             self.stage_full = !self.stage_full;
         }
         if close_focus {
-            match self.stage_focus.clone() {
+            match self.stage_focus {
                 Some(StageFocus::Watch(_)) => self.close_watch(),
                 _ => self.stage_focus = None,
             }
         }
-        if let Some(u) = actions_watch {
-            self.watch_stream(&u);
+        if let Some(sid) = actions_watch {
+            self.watch_stream(sid);
         }
         if let Some(id) = open_profile {
             self.modal = Modal::Profile { id };
@@ -1444,252 +1460,115 @@ impl App {
         }
     }
 
-    /// Posiciona (ou esconde) os navegadores embutidos depois de desenhar tudo.
-    pub fn place_stages(&mut self, ctx: &egui::Context) {
-        let zoom = ctx.zoom_factor();
-        let blocked = !matches!(self.modal, Modal::None)
-            || ctx.is_context_menu_open()
-            || ctx.memory(|m| m.any_popup_open());
-        let scale = |r: Option<Rect>| -> Option<Rect> {
-            if blocked {
-                return None;
-            }
-            r.map(|r| {
-                Rect::from_min_max(
-                    (r.min.to_vec2() * zoom).to_pos2(),
-                    (r.max.to_vec2() * zoom).to_pos2(),
-                )
-            })
-        };
-        // só mostra a página quando já tem imagem (antes disso, a animação do Covil)
-        let host_ready = self.stage_host.as_ref().is_some_and(|s| s.status.w > 0);
-        let watch_ready = self.stage_watch.as_ref().is_some_and(|s| s.status.w > 0);
-        let h = scale(self.stage_rect_host.take().filter(|_| host_ready));
-        let w = scale(self.stage_rect_watch.take().filter(|_| watch_ready));
-        if let Some(s) = self.stage_host.as_mut() {
-            s.place(h);
-        }
-        if let Some(s) = self.stage_watch.as_mut() {
-            s.place(w);
-        }
-    }
-
-    // ============================== SELETOR DE TELA ==============================
+    // ============================== SELETOR DE TELA NATIVO ==============================
 
     pub fn ui_share_picker(&mut self, ctx: &egui::Context, theme: &Theme, open: &mut bool) {
-        let mut tab: Option<String> = None;
-        let mut pick: Option<String> = None;
-        let mut browser = false;
+        let mut chosen: Option<CaptureSource> = None;
+        let mut refresh = false;
         let mut cancel = false;
         egui::Window::new(RichText::new("Transmitir tela").font(title_font(18.0)))
             .open(open)
             .collapsible(false)
             .resizable(false)
-            .fixed_size([620.0, 430.0])
+            .fixed_size([560.0, 440.0])
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Título:").color(theme.muted()));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.piik_post_title)
-                            .hint_text("ex.: Elden Ring co-op (opcional)")
-                            .desired_width(f32::INFINITY),
-                    );
-                });
-                ui.add_space(6.0);
-                let src = self.share_sources.clone();
-                let Some(src) = src else {
-                    ui.add_space(70.0);
-                    ui.vertical_centered(|ui| {
-                        ui.spinner();
-                        ui.add_space(6.0);
-                        let ready = self.piik.output.lock().host_url.is_some();
-                        ui.label(if ready {
-                            "Procurando janelas e telas…"
-                        } else {
-                            "Ligando o motor de transmissão…"
-                        });
-                        ui.label(
-                            RichText::new("Leva só alguns segundos na primeira vez.")
+                ui.label(
+                    RichText::new("Qualidade e fluidez (H.264 nativo, sem Piik e sem navegador)")
+                        .small()
+                        .color(theme.muted()),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for preset in StreamPreset::ALL {
+                        let sel = self.stream_preset == preset;
+                        let btn = egui::Button::new(
+                            RichText::new(preset.label())
                                 .small()
-                                .color(theme.muted()),
-                        );
-                    });
-                    return;
-                };
-                ui.horizontal(|ui| {
-                    for (t, label) in [
-                        ("window", "🎮  Janelas e jogos"),
-                        ("display", "🖥  Telas inteiras"),
-                    ] {
-                        if src.tabs.iter().any(|x| x == t) {
-                            let sel = src.active == t;
-                            let r = ui.add(
-                                egui::Button::new(RichText::new(label).font(bold_font(13.5)))
-                                    .selected(sel)
-                                    .corner_radius(CornerRadius::same(16)),
-                            );
-                            if r.clicked() && !sel {
-                                tab = Some(t.to_string());
-                            }
+                                .color(if sel { Color32::WHITE } else { theme.text() }),
+                        )
+                        .fill(if sel {
+                            theme.accent()
+                        } else {
+                            Color32::from_white_alpha(10)
+                        })
+                        .corner_radius(CornerRadius::same(14));
+                        if ui.add(btn).clicked() {
+                            self.stream_preset = preset;
                         }
                     }
                 });
-                ui.add_space(6.0);
-                let native = src.active == "window" || src.active == "display";
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    for (idx, label) in [
+                        (0u8, format!("Telas ({})", self.share_monitors.len())),
+                        (1u8, format!("Janelas e jogos ({})", self.share_windows.len())),
+                    ] {
+                        let sel = self.share_tab == idx;
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(label).font(bold_font(13.5)))
+                                    .selected(sel)
+                                    .corner_radius(CornerRadius::same(14)),
+                            )
+                            .clicked()
+                        {
+                            self.share_tab = idx;
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Atualizar lista").clicked() {
+                            refresh = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                let items = if self.share_tab == 0 {
+                    &self.share_monitors
+                } else {
+                    &self.share_windows
+                };
                 ScrollArea::vertical()
-                    .max_height(300.0)
+                    .max_height(265.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if native && !src.list.is_empty() {
-                            let cols = 3;
-                            let w = (ui.available_width() - 2.0 * 10.0) / cols as f32;
-                            for chunk in src.list.chunks(cols) {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 10.0;
-                                    for item in chunk {
-                                        let (rect, resp) = ui.allocate_exact_size(
-                                            Vec2::new(w, w * 0.62 + 26.0),
-                                            Sense::click(),
-                                        );
-                                        let hov = anim(
-                                            ctx,
-                                            ("src", &item.key),
-                                            resp.hovered() as u8 as f32,
-                                            0.12,
-                                        );
-                                        let p = ui.painter();
-                                        let img =
-                                            Rect::from_min_size(rect.min, Vec2::new(w, w * 0.62));
-                                        p.rect_filled(
-                                            img,
-                                            CornerRadius::same(10),
-                                            Color32::from_rgb(14, 11, 13),
-                                        );
-                                        let tex = item
-                                            .preview
-                                            .as_deref()
-                                            .and_then(preview_bytes)
-                                            .and_then(|b| self.tex.get(&b));
-                                        match tex {
-                                            Some(t) => {
-                                                egui::Image::new(&t)
-                                                    .corner_radius(CornerRadius::same(10))
-                                                    .maintain_aspect_ratio(true)
-                                                    .paint_at(ui, img.shrink(3.0));
-                                            }
-                                            None => {
-                                                ui.painter().text(
-                                                    img.center(),
-                                                    Align2::CENTER_CENTER,
-                                                    if src.active == "display" {
-                                                        "🖥"
-                                                    } else {
-                                                        "🎮"
-                                                    },
-                                                    FontId::proportional(28.0),
-                                                    theme.muted(),
-                                                );
-                                            }
-                                        }
-                                        ui.painter().rect_stroke(
-                                            img,
-                                            CornerRadius::same(10),
-                                            Stroke::new(
-                                                1.0 + hov * 1.5,
-                                                lerp(
-                                                    Color32::from_white_alpha(20),
-                                                    theme.accent(),
-                                                    hov,
-                                                ),
-                                            ),
-                                            StrokeKind::Inside,
-                                        );
-                                        let g = ui.painter().layout(
-                                            item.title.clone(),
-                                            FontId::proportional(12.5),
-                                            theme.text(),
-                                            w,
-                                        );
-                                        let g = if g.rows.len() > 1 {
-                                            let mut t: String =
-                                                item.title.chars().take(34).collect();
-                                            t.push('…');
-                                            ui.painter().layout_no_wrap(
-                                                t,
-                                                FontId::proportional(12.5),
-                                                theme.text(),
-                                            )
-                                        } else {
-                                            g
-                                        };
-                                        ui.painter().galley(
-                                            Pos2::new(rect.left() + 2.0, img.bottom() + 5.0),
-                                            g,
-                                            theme.text(),
-                                        );
-                                        if resp.on_hover_text(&item.title).clicked() {
-                                            pick = Some(item.key.clone());
-                                        }
-                                    }
-                                });
-                                ui.add_space(8.0);
-                            }
-                        } else if src.loading {
+                        if items.is_empty() {
                             ui.add_space(40.0);
                             ui.vertical_centered(|ui| {
-                                ui.spinner();
-                                ui.label("Procurando…");
-                            });
-                        } else {
-                            ui.add_space(30.0);
-                            ui.vertical_centered(|ui| {
                                 ui.label(
-                                    RichText::new("Não deu para listar as janelas aqui.")
-                                        .font(bold_font(14.0)),
-                                );
-                                if !src.issue.is_empty() {
-                                    ui.label(
-                                        RichText::new(&src.issue).small().color(theme.muted()),
-                                    );
-                                }
-                                ui.label(
-                                    RichText::new("Use o seletor do sistema logo abaixo.")
-                                        .small()
+                                    RichText::new("Nenhuma fonte encontrada nesta aba.")
                                         .color(theme.muted()),
                                 );
                             });
+                            return;
+                        }
+                        for item in items {
+                            let (w, h) = item.dimensions();
+                            let resp = ui.add_sized(
+                                [ui.available_width(), 44.0],
+                                egui::Button::new(
+                                    RichText::new(format!("{}   ({}×{})", item.title(), w, h))
+                                        .font(bold_font(13.0)),
+                                ),
+                            );
+                            if resp.clicked() {
+                                chosen = Some(item.clone());
+                            }
+                            ui.add_space(4.0);
                         }
                     });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if src.tabs.iter().any(|t| t == "browser")
-                        && ui
-                            .button("🖱 Usar o seletor do sistema")
-                            .on_hover_text(
-                                "Abre a janela padrão do Windows para escolher tela, janela ou aba",
-                            )
-                            .clicked()
-                    {
-                        browser = true;
+                ui.add_space(8.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Cancelar").clicked() {
+                        cancel = true;
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Cancelar").clicked() {
-                            cancel = true;
-                        }
-                    });
                 });
             });
-        if let Some(t) = tab {
-            self.share_js(&format!("window.__covil&&window.__covil.tab({:?})", t));
+        if refresh {
+            self.refresh_share_sources();
         }
-        if let Some(k) = pick {
-            let k = serde_json::to_string(&k).unwrap_or_default();
-            self.share_js(&format!("window.__covil&&window.__covil.pick({k})"));
-        }
-        if browser {
-            // o seletor do sistema precisa da página visível por um instante
-            self.share_js("window.__covil&&window.__covil.browser()");
+        if let Some(src) = chosen {
+            self.begin_capture(src);
         }
         if cancel {
             *open = false;

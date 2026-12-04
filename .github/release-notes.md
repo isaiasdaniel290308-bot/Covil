@@ -1,26 +1,19 @@
 ## Como instalar (Windows)
 
-1. Baixe o **`Covil-Setup.exe`** aqui embaixo, em *Assets* *(recomendado — cria atalho na Área de Trabalho e no Menu Iniciar, sem precisar de senha de administrador)*.
+1. Baixe o **`Covil-Setup.exe`** aqui embaixo, em *Assets* *(recomendado — instala sem precisar de senha de administrador, cria atalho na Área de Trabalho e no Menu Iniciar)*.
    - Se preferir não instalar, você também pode baixar o **`Covil.exe`** portátil e abrir direto.
 2. Se aparecer **"O Windows protegeu o computador"**, clique em **Mais informações** → **Executar assim mesmo**. O aviso aparece porque o Covil é novo e não tem assinatura digital paga; o código está todo aberto aqui no GitHub.
 3. Na primeira vez, o Firewall do Windows pergunta se o Covil pode usar a rede: clique em **Permitir**.
 
 Ao abrir, um guia rápido explica tudo. Ele pode ser reaberto no botão **?** no topo do chat.
 
-## O que tem nesta versão
+## Novidades da v0.3.0
 
-- Conta 100% local, cifrada com senha. Sem cadastro, sem servidor.
-- Rede integrada: amigos de qualquer casa se conectam só com o convite, sem abrir porta nem instalar VPN.
-- Chat com reações, respostas, emojis próprios e arquivos sem limite de tamanho.
-- Sala de voz com aperte-para-falar, volume por amigo e soundboard.
-- **DJ Covil**: toca YouTube e playlists do Spotify na sala de voz (`/tocar`).
-- **Ligação estilo Discord**: avatares grandes que acendem quando a pessoa fala e a transmissão de tela aparecendo dentro da própria ligação. O motor é o Piik, mas a tela dele fica escondida.
-- **Cara nova**: tema Brasa, trilho de Covis com ícones, animações e fontes próprias.
-- Perfil e temas totalmente personalizáveis.
+- **Transmissão de tela 100% nativa (Windows GPU + H.264 sobre Iroh):**
+  - **Adeus Piik e WebView2** — não precisa baixar nada extra e economiza ~200–300 MB de RAM.
+  - Captura direta da GPU do Windows (telas inteiras, janelas e jogos) com escolha de qualidade: **720p 30 FPS (Leve)**, **720p 60 FPS (Jogos)**, **1080p 30 FPS (Nítido)** e **1080p 60 FPS (Ultra)**.
+  - Proteção anti-lag: só envia vídeo para quem está assistindo e nunca acumula atraso se a internet de alguém oscilar.
+- **Mais leve e fluido:** sem clonagens pesadas de avatares/emojis por frame, menos uso de CPU/GPU quando a janela está em segundo plano e aplicativo focado 100% em Windows.
+- **Conta 100% local, voz Opus, DJ Covil (YouTube/Spotify) e rede P2P cifrada Iroh.**
 
-## Observações
-
-- A transmissão usa o "Microsoft Edge WebView2 Runtime", que já vem no Windows 10 e 11. Se o seu Windows não tiver, o Covil avisa e abre no navegador.
-- Quem hospeda o Covil e quer usar o DJ instala os componentes de música uma vez, em Configurações → Música.
-- Primeira versão: se algo não funcionar, abra uma *Issue* aqui no GitHub.
-- **Todo mundo precisa atualizar junto**: esta versão não conecta com a anterior (o Covil avisa).
+> **Importante:** todos os amigos precisam atualizar para a v0.3.0 juntos (protocolo v4).
