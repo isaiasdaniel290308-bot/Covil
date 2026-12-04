@@ -1665,7 +1665,7 @@ impl App {
                                     );
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if !st.running
+                                    if !st.busy
                                         && ui
                                             .add(
                                                 egui::Button::new(
@@ -1685,19 +1685,19 @@ impl App {
                                     }
                                 });
                             });
-                            if st.running {
+                            if st.busy {
                                 ui.add_space(4.0);
                                 ui.add(
                                     egui::ProgressBar::new(st.progress)
-                                        .text(&st.step)
+                                        .text(&st.message)
                                         .animate(true),
                                 );
-                            } else if let Some(err) = &st.error {
+                            } else if !st.message.is_empty() {
                                 ui.add_space(2.0);
                                 ui.label(
-                                    RichText::new(format!("Erro: {err}"))
+                                    RichText::new(&st.message)
                                         .small()
-                                        .color(Color32::from_rgb(242, 63, 67)),
+                                        .color(theme.muted()),
                                 );
                             }
                         });

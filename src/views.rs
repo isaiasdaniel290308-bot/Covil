@@ -2385,10 +2385,10 @@ impl App {
                     .color(theme.muted()),
             );
             ui.add_space(4.0);
-            if st.running {
+            if st.busy {
                 ui.add(
                     egui::ProgressBar::new(st.progress)
-                        .text(&st.step)
+                        .text(&st.message)
                         .animate(true),
                 );
             } else {
@@ -2408,11 +2408,11 @@ impl App {
                         self.repaint.clone(),
                     );
                 }
-                if let Some(err) = &st.error {
+                if !st.message.is_empty() {
                     ui.label(
-                        RichText::new(format!("Erro: {err}"))
+                        RichText::new(&st.message)
                             .small()
-                            .color(Color32::from_rgb(242, 63, 67)),
+                            .color(theme.muted()),
                     );
                 }
             }
