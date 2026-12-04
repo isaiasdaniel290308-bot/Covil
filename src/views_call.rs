@@ -741,10 +741,21 @@ impl App {
         let outer = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), height));
         ui.allocate_rect(outer, Sense::hover());
         let ctx = ui.ctx().clone();
-        let appear = anim(&ctx, "call-appear", 1.0, 0.25);
-        let stage = outer.shrink(10.0);
-        ui.painter()
-            .rect_filled(stage, CornerRadius::same(16), Color32::from_rgb(9, 7, 8));
+        let appear = anim(&ctx, "call-appear", 1.0, 0.22);
+        let stage = if self.stage_full {
+            outer
+        } else {
+            outer.shrink(10.0)
+        };
+        ui.painter().rect_filled(
+            stage,
+            CornerRadius::same(if self.stage_full { 0 } else { 16 }),
+            if self.stage_full {
+                Color32::BLACK
+            } else {
+                Color32::from_rgb(9, 7, 8)
+            },
+        );
         let c = self.conn.as_ref().unwrap();
         let in_voice = c.in_voice;
         let my_id = c.my_id;
@@ -757,19 +768,32 @@ impl App {
             .collect();
         let dj_title: Option<String> = c.music.current.as_ref().map(|t| t.title.clone());
 
+        // Em tela cheia com vídeo ativo, a barra de cima/baixo aparece suavemente ao mover o mouse nas bordas.
+        let fs_video = self.stage_full && self.stage_focus.is_some();
+        let pointer_near_hud = ctx.input(|i| {
+            i.pointer.hover_pos().is_some_and(|p| {
+                p.y < stage.top() + 72.0 || p.y > stage.bottom() - 96.0
+            })
+        });
+        let hud_alpha = if fs_video {
+            anim(&ctx, "fs-hud", pointer_near_hud as u8 as f32, 0.18)
+        } else {
+            1.0
+        };
+
         // barra de cima
         let top = Rect::from_min_size(
             stage.min + Vec2::new(14.0, 10.0),
-            Vec2::new(stage.width() - 28.0, 26.0),
+            Vec2::new(stage.width() - 28.0, 28.0),
         );
         let mut close_focus = false;
         let mut toggle_full = false;
-        {
-            let mut tui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(top)
-                    .layout(Layout::left_to_right(Align::Center)),
-            );
+        let mut new_stream_vol: Option<f32> = None;
+        let render_top = |tui: &mut egui::Ui,
+                          close_focus: &mut bool,
+                          toggle_full: &mut bool,
+                          new_stream_vol: &mut Option<f32>| {
+            tui.set_opacity(hud_alpha);
             match self.stage_focus {
                 Some(f) => {
                     let (who, title, spec) = match f {
@@ -778,30 +802,43 @@ impl App {
                                 .capturer
                                 .as_ref()
                                 .map(|cap| {
-                                    (
-                                        cap.title.clone(),
-                                        format!("{}p • {} FPS", cap.height, cap.preset.fps()),
-                                    )
+                                    let real = cap.current_fps();
+                                    let fps_txt = if real > 0 {
+                                        format!("{real} FPS")
+                                    } else {
+                                        format!("{} FPS", cap.preset.fps())
+                                    };
+                                    (cap.title.clone(), format!("{}p • {fps_txt}", cap.height))
                                 })
                                 .unwrap_or_default();
                             ("Sua tela".to_string(), t, sp)
                         }
-                        StageFocus::Watch(sid) => c
-                            .members
-                            .get(&sid)
-                            .and_then(|m| {
-                                m.live.as_ref().map(|l| {
-                                    let sp = if l.height > 0 && l.fps > 0 {
-                                        format!("{}p • {} FPS", l.height, l.fps)
-                                    } else {
-                                        String::new()
-                                    };
-                                    (m.profile.display_name.clone(), l.title.clone(), sp)
+                        StageFocus::Watch(sid) => {
+                            let real = self
+                                .decoder
+                                .as_ref()
+                                .map(|d| d.current_fps())
+                                .unwrap_or(0);
+                            c.members
+                                .get(&sid)
+                                .and_then(|m| {
+                                    m.live.as_ref().map(|l| {
+                                        let sp = if real > 0 && l.height > 0 {
+                                            format!("{}p • {real} FPS", l.height)
+                                        } else if l.height > 0 && l.fps > 0 {
+                                            format!("{}p • {} FPS", l.height, l.fps)
+                                        } else {
+                                            String::new()
+                                        };
+                                        (m.profile.display_name.clone(), l.title.clone(), sp)
+                                    })
                                 })
-                            })
-                            .unwrap_or_else(|| ("Transmissão".into(), String::new(), String::new())),
+                                .unwrap_or_else(|| {
+                                    ("Transmissão".into(), String::new(), String::new())
+                                })
+                        }
                     };
-                    live_badge(&mut tui, false);
+                    live_badge(tui, false);
                     tui.label(
                         RichText::new(who)
                             .font(bold_font(14.0))
@@ -811,7 +848,7 @@ impl App {
                         tui.label(
                             RichText::new(spec)
                                 .small()
-                                .color(Color32::from_white_alpha(175)),
+                                .color(Color32::from_white_alpha(185)),
                         );
                     }
                     if !title.is_empty() {
@@ -836,7 +873,7 @@ impl App {
             }
             tui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let full_label = if self.stage_full {
-                    "Mostrar chat"
+                    "Sair da tela cheia (Esc)"
                 } else {
                     "Tela cheia"
                 };
@@ -847,7 +884,7 @@ impl App {
                     )
                     .clicked()
                 {
-                    toggle_full = true;
+                    *toggle_full = true;
                 }
                 if self.stage_focus.is_some()
                     && ui
@@ -861,17 +898,72 @@ impl App {
                         )
                         .clicked()
                 {
-                    close_focus = true;
+                    *close_focus = true;
+                }
+                if matches!(self.stage_focus, Some(StageFocus::Watch(_))) {
+                    let mut v = self.stream_volume;
+                    let r = ui
+                        .add(egui::Slider::new(&mut v, 0.0..=2.0).show_value(false))
+                        .on_hover_text(format!("Volume do som da tela: {}%", (v * 100.0).round()));
+                    ui.label(
+                        RichText::new("Som")
+                            .small()
+                            .color(Color32::from_white_alpha(190)),
+                    );
+                    if r.changed() {
+                        *new_stream_vol = Some(v);
+                    }
                 }
             });
+        };
+        if hud_alpha > 0.04 {
+            if fs_video {
+                egui::Area::new(egui::Id::new("fs_top_hud"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(top.min - Vec2::new(8.0, 4.0))
+                    .show(&ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(Color32::from_black_alpha((hud_alpha * 180.0) as u8))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                ui.set_min_width(top.width());
+                                ui.set_max_width(top.width());
+                                ui.horizontal(|ui| {
+                                    render_top(
+                                        ui,
+                                        &mut close_focus,
+                                        &mut toggle_full,
+                                        &mut new_stream_vol,
+                                    );
+                                });
+                            });
+                    });
+            } else {
+                let mut tui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(top)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                render_top(
+                    &mut tui,
+                    &mut close_focus,
+                    &mut toggle_full,
+                    &mut new_stream_vol,
+                );
+            }
         }
 
         // área de conteúdo e barra de controles
-        let controls_h = 64.0;
-        let content = Rect::from_min_max(
-            Pos2::new(stage.left() + 12.0, top.bottom() + 8.0),
-            Pos2::new(stage.right() - 12.0, stage.bottom() - controls_h),
-        );
+        let controls_h = if fs_video { 0.0 } else { 64.0 };
+        let content = if fs_video {
+            stage
+        } else {
+            Rect::from_min_max(
+                Pos2::new(stage.left() + 12.0, top.bottom() + 8.0),
+                Pos2::new(stage.right() - 12.0, stage.bottom() - controls_h),
+            )
+        };
 
         let mut actions_watch: Option<u32> = None;
         let mut open_profile: Option<u32> = None;
@@ -905,7 +997,7 @@ impl App {
         }
 
         let (grid_area, video_area) = if self.stage_focus.is_some() {
-            let strip = if tiles.is_empty() {
+            let strip = if fs_video || tiles.is_empty() {
                 0.0
             } else {
                 (content.height() * 0.22).clamp(70.0, 110.0)
@@ -965,8 +1057,9 @@ impl App {
                         }
                         if let Some((_, tex)) = &self.video_tex {
                             let aspect = f.width as f32 / f.height as f32;
-                            let avail_w = (v.width() - 4.0).max(1.0);
-                            let avail_h = (v.height() - 4.0).max(1.0);
+                            let pad = if fs_video { 0.0 } else { 4.0 };
+                            let avail_w = (v.width() - pad).max(1.0);
+                            let avail_h = (v.height() - pad).max(1.0);
                             let (dw, dh) = if avail_w / avail_h > aspect {
                                 (avail_h * aspect, avail_h)
                             } else {
@@ -974,8 +1067,12 @@ impl App {
                             };
                             let target = Rect::from_center_size(v.center(), Vec2::new(dw, dh));
                             egui::Image::new(tex)
-                                .corner_radius(CornerRadius::same(10))
+                                .corner_radius(CornerRadius::same(if fs_video { 0 } else { 10 }))
                                 .paint_at(ui, target);
+                            let vr = ui.interact(target, ui.id().with("video-dbl"), Sense::click());
+                            if vr.double_clicked() {
+                                toggle_full = true;
+                            }
                             drew_video = true;
                         }
                     }
@@ -1307,9 +1404,12 @@ impl App {
             );
         }
 
-        // barra de controles
+        // barra de controles (flutuante com fade em tela cheia)
         let bar = Rect::from_center_size(
-            Pos2::new(stage.center().x, stage.bottom() - controls_h / 2.0),
+            Pos2::new(
+                stage.center().x,
+                stage.bottom() - if fs_video { 38.0 } else { controls_h / 2.0 },
+            ),
             Vec2::new(340.0, 48.0),
         );
         let mut leave = false;
@@ -1325,12 +1425,20 @@ impl App {
             .map(|c| (c.muted, c.deafened))
             .unwrap_or_default();
         let live = self.capturer.is_some();
-        {
+        if hud_alpha > 0.04 {
+            if fs_video {
+                ui.painter().rect_filled(
+                    bar.expand2(Vec2::new(12.0, 6.0)),
+                    CornerRadius::same(28),
+                    Color32::from_black_alpha((hud_alpha * 185.0) as u8),
+                );
+            }
             let mut b = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(bar)
                     .layout(Layout::left_to_right(Align::Center)),
             );
+            b.set_opacity(hud_alpha);
             b.spacing_mut().item_spacing.x = 12.0;
             if in_voice {
                 let w = 5.0 * 44.0 + 4.0 * 12.0;
@@ -1422,8 +1530,11 @@ impl App {
         }
 
         // aplica
+        if let Some(v) = new_stream_vol {
+            self.set_stream_volume(v);
+        }
         if toggle_full {
-            self.stage_full = !self.stage_full;
+            self.set_stage_fullscreen(&ctx, !self.stage_full);
         }
         if close_focus {
             match self.stage_focus {
@@ -1498,7 +1609,12 @@ impl App {
                         }
                     }
                 });
-                ui.add_space(10.0);
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut self.share_with_audio,
+                    "Compartilhar som do sistema (exclui o som do Covil, sem eco)",
+                );
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     for (idx, label) in [
                         (0u8, format!("Telas ({})", self.share_monitors.len())),

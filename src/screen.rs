@@ -1,8 +1,10 @@
-//! Motor nativo de transmissão de tela do Covil (Windows Graphics Capture + OpenH264).
+//! Motor nativo de transmissão de tela do Covil (Windows Graphics Capture + OpenH264 + WASAPI).
 //!
-//! Sem Piik, sem navegador embutido (WebView2) e sem downloads externos:
-//! captura direto da GPU do Windows, comprime em H.264 em tempo real e trafega
-//! pela própria conexão QUIC cifrada do Iroh.
+//! - Captura de tela/janela via Windows Graphics Capture (GPU) desacoplada da codificação.
+//! - Redimensionamento + conversão RGBA -> YUV420 fundidos em uma única passada sem alocação por quadro.
+//! - Codificação H.264 multi-thread de baixa latência (OpenH264) sobre Iroh QUIC.
+//! - Captura de áudio do sistema via WASAPI Process Loopback EXCLUINDO o próprio processo do Covil
+//!   (captura o som do jogo/navegador sem dar eco na voz dos amigos).
 
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -11,10 +13,11 @@ use openh264::encoder::{
     BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod,
     RateControlMode, UsageType,
 };
-use openh264::formats::{RgbaSliceU8, YUVBuffer, YUVSource};
+use openh264::formats::{YUVSlices, YUVSource};
 use openh264::OpenH264API;
-use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use parking_lot::{Condvar, Mutex};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc as tokio_mpsc;
@@ -77,7 +80,7 @@ impl StreamPreset {
     pub fn bitrate_bps(self) -> u32 {
         match self {
             Self::Light => 1_800_000,
-            Self::Balanced => 3_200_000,
+            Self::Balanced => 3_500_000,
             Self::High => 4_500_000,
             Self::Ultra => 6_500_000,
         }
@@ -185,23 +188,72 @@ pub struct DecodedFrame {
 
 pub type SharedFrame = Arc<Mutex<Option<DecodedFrame>>>;
 
+struct RawFrame {
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+}
+
+/// Slot de "último quadro" entre a thread de captura e a thread de codificação.
+/// Se o encoder ainda estiver ocupado, o quadro antigo é sobrescrito — zero atraso.
+struct FrameSlot {
+    latest: Mutex<Option<RawFrame>>,
+    notify: Condvar,
+}
+
+impl FrameSlot {
+    fn new() -> Self {
+        Self {
+            latest: Mutex::new(None),
+            notify: Condvar::new(),
+        }
+    }
+
+    fn push(&self, width: usize, height: usize, src: &[u8]) {
+        let mut guard = self.latest.lock();
+        match guard.as_mut() {
+            Some(f) => {
+                f.width = width;
+                f.height = height;
+                f.rgba.clear();
+                f.rgba.extend_from_slice(src);
+            }
+            None => {
+                *guard = Some(RawFrame {
+                    width,
+                    height,
+                    rgba: src.to_vec(),
+                });
+            }
+        }
+        self.notify.notify_one();
+    }
+
+    fn take_blocking(&self, stopped: &AtomicBool) -> Option<RawFrame> {
+        let mut guard = self.latest.lock();
+        loop {
+            if let Some(f) = guard.take() {
+                return Some(f);
+            }
+            if stopped.load(Ordering::Relaxed) {
+                return None;
+            }
+            self.notify.wait_for(&mut guard, Duration::from_millis(50));
+        }
+    }
+}
+
 struct CaptureFlags {
-    preset: StreamPreset,
-    out_tx: tokio_mpsc::Sender<VideoPacket>,
-    preview: SharedFrame,
-    force_keyframe: Arc<AtomicBool>,
+    min_interval: Duration,
+    slot: Arc<FrameSlot>,
     stopped: Arc<AtomicBool>,
     repaint: Arc<dyn Fn() + Send + Sync>,
 }
 
 struct CaptureHandler {
     flags: CaptureFlags,
-    encoder: Encoder,
-    min_interval: Duration,
     last_frame: Instant,
     nopad_buf: Vec<u8>,
-    scaled_buf: Vec<u8>,
-    seq: u64,
 }
 
 impl GraphicsCaptureApiHandler for CaptureHandler {
@@ -209,27 +261,11 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
     type Error = anyhow::Error;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        let p = ctx.flags.preset;
-        let cfg = EncoderConfig::new()
-            .usage_type(UsageType::ScreenContentRealTime)
-            .rate_control_mode(RateControlMode::Bitrate)
-            .bitrate(BitRate::from_bps(p.bitrate_bps()))
-            .max_frame_rate(FrameRate::from_hz(p.fps() as f32))
-            .intra_frame_period(IntraFramePeriod::from_num_frames(p.fps() as u32 * 2))
-            .complexity(Complexity::Low)
-            .skip_frames(true);
-        let api = OpenH264API::from_source();
-        let encoder =
-            Encoder::with_api_config(api, cfg).map_err(|e| anyhow!("encoder H.264: {e}"))?;
-        let min_interval = Duration::from_nanos(1_000_000_000 / p.fps().max(1) as u64);
+        let min_interval = ctx.flags.min_interval;
         Ok(Self {
             flags: ctx.flags,
-            encoder,
-            min_interval,
             last_frame: Instant::now() - min_interval,
             nopad_buf: Vec::new(),
-            scaled_buf: Vec::new(),
-            seq: 0,
         })
     }
 
@@ -242,7 +278,7 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
             capture_control.stop();
             return Ok(());
         }
-        if self.last_frame.elapsed() < self.min_interval {
+        if self.last_frame.elapsed() < self.flags.min_interval {
             return Ok(());
         }
         self.last_frame = Instant::now();
@@ -257,56 +293,122 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
             Err(_) => return Ok(()),
         };
         let raw = fb.as_nopadding_buffer(&mut self.nopad_buf);
+        self.flags.slot.push(src_w, src_h, raw);
+        Ok(())
+    }
 
-        let (dst_w, dst_h) = target_dims(src_w, src_h, self.flags.preset.max_height() as usize);
-        let rgba: &[u8] = if dst_w == src_w && dst_h == src_h {
-            raw
-        } else {
-            downscale_rgba(raw, src_w, src_h, dst_w, dst_h, &mut self.scaled_buf);
-            &self.scaled_buf
-        };
+    fn on_closed(&mut self) -> Result<(), Self::Error> {
+        self.flags.stopped.store(true, Ordering::Relaxed);
+        self.flags.slot.notify.notify_all();
+        (self.flags.repaint)();
+        Ok(())
+    }
+}
 
-        // Atualiza prévia local (zero custo de decodificação para quem transmite).
-        self.seq += 1;
-        {
-            let mut slot = self.flags.preview.lock();
-            match slot.as_mut() {
-                Some(f) => {
-                    f.width = dst_w;
-                    f.height = dst_h;
-                    f.rgba.clear();
-                    f.rgba.extend_from_slice(rgba);
-                    f.seq = self.seq;
-                }
-                None => {
-                    *slot = Some(DecodedFrame {
-                        width: dst_w,
-                        height: dst_h,
-                        rgba: rgba.to_vec(),
-                        seq: self.seq,
-                    });
+fn run_encoder_thread(
+    preset: StreamPreset,
+    slot: Arc<FrameSlot>,
+    out_tx: tokio_mpsc::Sender<VideoPacket>,
+    preview: SharedFrame,
+    force_keyframe: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    live_fps: Arc<AtomicU32>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+) {
+    let cfg = EncoderConfig::new()
+        .usage_type(UsageType::CameraVideoRealTime)
+        .rate_control_mode(RateControlMode::Bitrate)
+        .bitrate(BitRate::from_bps(preset.bitrate_bps()))
+        .max_frame_rate(FrameRate::from_hz(preset.fps() as f32))
+        .intra_frame_period(IntraFramePeriod::from_num_frames(preset.fps() as u32 * 2))
+        .complexity(Complexity::Low)
+        .num_threads(4)
+        .background_detection(false)
+        .adaptive_quantization(false)
+        .scene_change_detect(false)
+        .skip_frames(true);
+    let api = OpenH264API::from_source();
+    let Ok(mut encoder) = Encoder::with_api_config(api, cfg) else {
+        stopped.store(true, Ordering::Relaxed);
+        return;
+    };
+
+    let mut y_buf: Vec<u8> = Vec::new();
+    let mut u_buf: Vec<u8> = Vec::new();
+    let mut v_buf: Vec<u8> = Vec::new();
+    let mut preview_rgba: Vec<u8> = Vec::new();
+    let mut seq = 0u64;
+    let mut last_preview = Instant::now() - Duration::from_secs(1);
+    let mut fps_win = Instant::now();
+    let mut fps_count = 0u32;
+
+    while let Some(raw) = slot.take_blocking(&stopped) {
+        if stopped.load(Ordering::Relaxed) {
+            break;
+        }
+        let (dst_w, dst_h) = target_dims(raw.width, raw.height, preset.max_height() as usize);
+
+        // Passada única fundida: redimensionamento + conversão RGBA -> YUV420 (zero alocação).
+        downscale_rgba_to_i420(
+            &raw.rgba,
+            raw.width,
+            raw.height,
+            dst_w,
+            dst_h,
+            &mut y_buf,
+            &mut u_buf,
+            &mut v_buf,
+        );
+
+        // Atualiza a prévia local no máximo a 20 FPS para não gastar GPU de quem está jogando.
+        if last_preview.elapsed() >= Duration::from_millis(50) {
+            last_preview = Instant::now();
+            let (pw, ph) = target_dims(raw.width, raw.height, 480);
+            downscale_rgba(&raw.rgba, raw.width, raw.height, pw, ph, &mut preview_rgba);
+            seq += 1;
+            {
+                let mut pslot = preview.lock();
+                match pslot.as_mut() {
+                    Some(f) => {
+                        f.width = pw;
+                        f.height = ph;
+                        f.rgba.clear();
+                        f.rgba.extend_from_slice(&preview_rgba);
+                        f.seq = seq;
+                    }
+                    None => {
+                        *pslot = Some(DecodedFrame {
+                            width: pw,
+                            height: ph,
+                            rgba: preview_rgba.clone(),
+                            seq,
+                        });
+                    }
                 }
             }
-        }
-        (self.flags.repaint)();
-
-        // Se algum espectador novo entrou ou perdeu quadro, força I-frame imediato.
-        if self.flags.force_keyframe.swap(false, Ordering::AcqRel) {
-            self.encoder.force_intra_frame();
+            repaint();
         }
 
-        let yuv = YUVBuffer::from_rgb_source(RgbaSliceU8::new(rgba, (dst_w, dst_h)));
-        let bs = match self.encoder.encode(&yuv) {
+        if force_keyframe.swap(false, Ordering::AcqRel) {
+            encoder.force_intra_frame();
+        }
+
+        let yuv = YUVSlices::new(
+            (&y_buf, &u_buf, &v_buf),
+            (dst_w, dst_h),
+            (dst_w, dst_w / 2, dst_w / 2),
+        );
+        let bs = match encoder.encode(&yuv) {
             Ok(bs) => bs,
-            Err(_) => return Ok(()),
+            Err(_) => continue,
         };
         let ftype = bs.frame_type();
         if matches!(ftype, FrameType::Skip | FrameType::Invalid) {
-            return Ok(());
+            continue;
         }
         let data = bs.to_vec();
         if data.is_empty() {
-            return Ok(());
+            continue;
         }
         let keyframe = matches!(ftype, FrameType::IDR | FrameType::I);
         let pkt = VideoPacket {
@@ -316,27 +418,118 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
             height: dst_h as u16,
             data,
         };
-        // Canal com capacidade pequena: se a rede estiver congestionada, descarta o quadro
-        // para não acumular atraso (latência zero).
-        let _ = self.flags.out_tx.try_send(pkt);
-        Ok(())
-    }
+        let _ = out_tx.try_send(pkt);
 
-    fn on_closed(&mut self) -> Result<(), Self::Error> {
-        self.flags.stopped.store(true, Ordering::Relaxed);
-        (self.flags.repaint)();
-        Ok(())
+        fps_count += 1;
+        if fps_win.elapsed() >= Duration::from_secs(1) {
+            live_fps.store(fps_count, Ordering::Relaxed);
+            fps_count = 0;
+            fps_win = Instant::now();
+        }
     }
+    live_fps.store(0, Ordering::Relaxed);
 }
 
-/// Sessão ativa de captura de tela do usuário local.
+/// Captura o áudio do sistema via WASAPI Process Loopback EXCLUINDO o processo do próprio Covil.
+/// Assim, o som do jogo/navegador vai limpo para os amigos sem dar eco na voz nem no DJ.
+fn run_system_audio_thread(
+    audio_tx: tokio_mpsc::UnboundedSender<Vec<u8>>,
+    stopped: Arc<AtomicBool>,
+) {
+    use wasapi::*;
+    if initialize_mta().is_err() {
+        return;
+    }
+    let pid = std::process::id();
+    // include_tree = false => PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE (exclui o Covil!)
+    let Ok(mut client) = AudioClient::new_application_loopback_client(pid, false) else {
+        return;
+    };
+    let format = WaveFormat::new(32, 32, SampleType::Float, 48_000, 1, None);
+    let mode = StreamMode::EventsShared {
+        autoconvert: true,
+        buffer_duration_hns: 0,
+    };
+    if client
+        .initialize_client(&format, Direction::Capture, mode, None)
+        .is_err()
+    {
+        return;
+    }
+    let Ok(h_event) = client.set_get_eventhandle() else {
+        return;
+    };
+    let Ok(capture) = client.get_audiocaptureclient() else {
+        return;
+    };
+    let Ok(mut enc) = opus_pure::OpusEncoder::new(48_000, 1, opus_pure::Application::Audio) else {
+        return;
+    };
+    enc.bitrate_bps = 128_000;
+
+    if client.start_stream().is_err() {
+        return;
+    }
+
+    const FRAME_SAMPLES: usize = 960; // 20 ms a 48 kHz
+    const FRAME_BYTES: usize = FRAME_SAMPLES * 4;
+    let mut byte_queue: VecDeque<u8> = VecDeque::with_capacity(FRAME_BYTES * 8);
+    let mut pcm = [0.0f32; FRAME_SAMPLES];
+    let mut out_buf = vec![0u8; opus_pure::MAX_PACKET_BYTES];
+
+    while !stopped.load(Ordering::Relaxed) {
+        let _ = h_event.wait_for_event(100);
+        if stopped.load(Ordering::Relaxed) {
+            break;
+        }
+        while let Ok(Some(frames)) = capture.get_next_packet_size() {
+            if frames == 0 {
+                break;
+            }
+            if capture.read_from_device_to_deque(&mut byte_queue).is_err() {
+                break;
+            }
+        }
+        // Evita acúmulo de atraso (>120 ms).
+        if byte_queue.len() > FRAME_BYTES * 6 {
+            let excess = byte_queue.len() - FRAME_BYTES * 2;
+            byte_queue.drain(..excess - (excess % 4));
+        }
+        while byte_queue.len() >= FRAME_BYTES {
+            let mut sum_sq = 0.0f32;
+            for sample in pcm.iter_mut() {
+                let b0 = byte_queue.pop_front().unwrap();
+                let b1 = byte_queue.pop_front().unwrap();
+                let b2 = byte_queue.pop_front().unwrap();
+                let b3 = byte_queue.pop_front().unwrap();
+                let v = f32::from_le_bytes([b0, b1, b2, b3]).clamp(-1.0, 1.0);
+                sum_sq += v * v;
+                *sample = v;
+            }
+            // Pula silêncio absoluto para economizar banda.
+            let rms = (sum_sq / FRAME_SAMPLES as f32).sqrt();
+            if rms < 0.0004 {
+                continue;
+            }
+            if let Ok(n) = enc.encode(&pcm, FRAME_SAMPLES, &mut out_buf) {
+                let _ = audio_tx.send(out_buf[..n].to_vec());
+            }
+        }
+    }
+    let _ = client.stop_stream();
+}
+
+/// Sessão ativa de captura de tela + áudio do sistema do usuário local.
 pub struct ScreenCapturer {
     control: Option<CaptureControl<CaptureHandler, anyhow::Error>>,
+    slot: Arc<FrameSlot>,
     pub preview: SharedFrame,
     pub force_keyframe: Arc<AtomicBool>,
     pub stopped: Arc<AtomicBool>,
+    pub live_fps: Arc<AtomicU32>,
     pub title: String,
     pub preset: StreamPreset,
+    pub with_audio: bool,
     pub width: u16,
     pub height: u16,
 }
@@ -345,12 +538,16 @@ impl ScreenCapturer {
     pub fn start(
         source: &CaptureSource,
         preset: StreamPreset,
+        with_audio: bool,
         out_tx: tokio_mpsc::Sender<VideoPacket>,
+        audio_tx: tokio_mpsc::UnboundedSender<Vec<u8>>,
         repaint: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
         let preview: SharedFrame = Arc::new(Mutex::new(None));
         let force_keyframe = Arc::new(AtomicBool::new(true));
         let stopped = Arc::new(AtomicBool::new(false));
+        let live_fps = Arc::new(AtomicU32::new(0));
+        let slot = Arc::new(FrameSlot::new());
         let (sw, sh) = source.dimensions();
         let (tw, th) = target_dims(
             sw.max(16) as usize,
@@ -359,12 +556,10 @@ impl ScreenCapturer {
         );
         let interval = Duration::from_nanos(1_000_000_000 / preset.fps().max(1) as u64);
         let flags = CaptureFlags {
-            preset,
-            out_tx,
-            preview: preview.clone(),
-            force_keyframe: force_keyframe.clone(),
+            min_interval: interval,
+            slot: slot.clone(),
             stopped: stopped.clone(),
-            repaint,
+            repaint: repaint.clone(),
         };
 
         let control = match source {
@@ -401,13 +596,41 @@ impl ScreenCapturer {
             }
         };
 
+        // Thread dedicada de codificação H.264 (não trava a captura da GPU).
+        {
+            let slot_e = slot.clone();
+            let prev_e = preview.clone();
+            let kf_e = force_keyframe.clone();
+            let stop_e = stopped.clone();
+            let fps_e = live_fps.clone();
+            let rp_e = repaint.clone();
+            let _ = std::thread::Builder::new()
+                .name("covil-video-enc".into())
+                .spawn(move || {
+                    run_encoder_thread(preset, slot_e, out_tx, prev_e, kf_e, stop_e, fps_e, rp_e);
+                });
+        }
+
+        // Thread dedicada de áudio do sistema (excluindo o próprio Covil).
+        if with_audio {
+            let stop_a = stopped.clone();
+            let _ = std::thread::Builder::new()
+                .name("covil-screen-audio".into())
+                .spawn(move || {
+                    run_system_audio_thread(audio_tx, stop_a);
+                });
+        }
+
         Ok(Self {
             control: Some(control),
+            slot,
             preview,
             force_keyframe,
             stopped,
+            live_fps,
             title: source.title().to_string(),
             preset,
+            with_audio,
             width: tw as u16,
             height: th as u16,
         })
@@ -417,6 +640,10 @@ impl ScreenCapturer {
         self.force_keyframe.store(true, Ordering::Release);
     }
 
+    pub fn current_fps(&self) -> u32 {
+        self.live_fps.load(Ordering::Relaxed)
+    }
+
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
             || self.control.as_ref().is_some_and(|c| c.is_finished())
@@ -424,6 +651,7 @@ impl ScreenCapturer {
 
     pub fn stop(&mut self) {
         self.stopped.store(true, Ordering::Relaxed);
+        self.slot.notify.notify_all();
         if let Some(ctrl) = self.control.take() {
             let _ = ctrl.stop();
         }
@@ -441,7 +669,8 @@ pub struct VideoDecoder {
     pub tx: Sender<VideoPacket>,
     pub frame: SharedFrame,
     pub streamer_id: u32,
-    pub fps_counter: Arc<AtomicU64>,
+    pub live_fps: Arc<AtomicU32>,
+    pub total_frames: Arc<AtomicU64>,
 }
 
 impl VideoDecoder {
@@ -449,14 +678,18 @@ impl VideoDecoder {
         let (tx, rx): (Sender<VideoPacket>, Receiver<VideoPacket>) = bounded(4);
         let frame: SharedFrame = Arc::new(Mutex::new(None));
         let frame_t = frame.clone();
-        let fps_counter = Arc::new(AtomicU64::new(0));
-        let fps_t = fps_counter.clone();
+        let live_fps = Arc::new(AtomicU32::new(0));
+        let fps_t = live_fps.clone();
+        let total_frames = Arc::new(AtomicU64::new(0));
+        let tot_t = total_frames.clone();
         std::thread::Builder::new()
             .name("covil-video-dec".into())
             .spawn(move || {
                 let Ok(mut dec) = Decoder::new() else { return };
                 let mut seq = 0u64;
                 let mut rgba_buf = Vec::new();
+                let mut fps_win = Instant::now();
+                let mut fps_count = 0u32;
                 while let Ok(pkt) = rx.recv() {
                     if let Ok(Some(yuv)) = dec.decode(&pkt.data) {
                         let (w, h) = yuv.dimensions();
@@ -469,7 +702,13 @@ impl VideoDecoder {
                         }
                         yuv.write_rgba8(&mut rgba_buf);
                         seq += 1;
-                        fps_t.fetch_add(1, Ordering::Relaxed);
+                        tot_t.fetch_add(1, Ordering::Relaxed);
+                        fps_count += 1;
+                        if fps_win.elapsed() >= Duration::from_secs(1) {
+                            fps_t.store(fps_count, Ordering::Relaxed);
+                            fps_count = 0;
+                            fps_win = Instant::now();
+                        }
                         {
                             let mut slot = frame_t.lock();
                             match slot.as_mut() {
@@ -499,8 +738,13 @@ impl VideoDecoder {
             tx,
             frame,
             streamer_id,
-            fps_counter,
+            live_fps,
+            total_frames,
         }
+    }
+
+    pub fn current_fps(&self) -> u32 {
+        self.live_fps.load(Ordering::Relaxed)
     }
 }
 
@@ -517,7 +761,66 @@ pub fn target_dims(src_w: usize, src_h: usize, max_h: usize) -> (usize, usize) {
     (w, h)
 }
 
-/// Redimensionamento rápido (nearest-neighbor) de RGBA para buffer reutilizável.
+/// Passada única fundida: redimensionamento + conversão RGBA8 -> I420 (BT.601 inteiro rápido).
+#[allow(clippy::too_many_arguments)]
+fn downscale_rgba_to_i420(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    y_out: &mut Vec<u8>,
+    u_out: &mut Vec<u8>,
+    v_out: &mut Vec<u8>,
+) {
+    let y_len = dw * dh;
+    let uv_w = dw / 2;
+    let uv_len = uv_w * (dh / 2);
+    if y_out.len() != y_len {
+        y_out.resize(y_len, 16);
+    }
+    if u_out.len() != uv_len {
+        u_out.resize(uv_len, 128);
+    }
+    if v_out.len() != uv_len {
+        v_out.resize(uv_len, 128);
+    }
+
+    let x_step = (sw << 16) / dw;
+    let y_step = (sh << 16) / dh;
+    let src_len = src.len();
+
+    for y in 0..dh {
+        let sy = (y * y_step) >> 16;
+        let srow = sy * sw * 4;
+        let yrow = y * dw;
+        let sample_uv = (y & 1) == 0;
+        let uvrow = (y >> 1) * uv_w;
+
+        for x in 0..dw {
+            let sx = (x * x_step) >> 16;
+            let si = srow + sx * 4;
+            if si + 3 >= src_len {
+                continue;
+            }
+            let r = src[si] as i32;
+            let g = src[si + 1] as i32;
+            let b = src[si + 2] as i32;
+            let luma = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            y_out[yrow + x] = luma.clamp(0, 255) as u8;
+
+            if sample_uv && (x & 1) == 0 {
+                let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+                let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+                let uvi = uvrow + (x >> 1);
+                u_out[uvi] = u.clamp(0, 255) as u8;
+                v_out[uvi] = v.clamp(0, 255) as u8;
+            }
+        }
+    }
+}
+
+/// Redimensionamento rápido de RGBA para prévia local.
 fn downscale_rgba(
     src: &[u8],
     sw: usize,

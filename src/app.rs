@@ -186,6 +186,9 @@ pub struct App {
     pub video_tex: Option<(u64, TextureHandle)>,
     pub stage_focus: Option<StageFocus>,
     pub stream_preset: StreamPreset,
+    pub share_with_audio: bool,
+    pub stream_volume: f32,
+    pub os_fullscreen: bool,
     pub share_monitors: Vec<CaptureSource>,
     pub share_windows: Vec<CaptureSource>,
     pub share_tab: u8,
@@ -410,6 +413,9 @@ impl App {
             video_tex: None,
             stage_focus: None,
             stream_preset: StreamPreset::default(),
+            share_with_audio: true,
+            stream_volume: 1.0,
+            os_fullscreen: false,
             share_monitors: Vec::new(),
             share_windows: Vec::new(),
             share_tab: 0,
@@ -1115,7 +1121,11 @@ impl App {
 
     /// Inicia a captura nativa da fonte escolhida e anuncia para a sala.
     pub fn begin_capture(&mut self, source: CaptureSource) {
-        let Some(video_tx) = self.conn.as_ref().map(|c| c.handle.video.clone()) else {
+        let Some((video_tx, audio_tx)) = self
+            .conn
+            .as_ref()
+            .map(|c| (c.handle.video.clone(), c.handle.stream_audio.clone()))
+        else {
             self.toast("Conecte-se a um Covil primeiro.");
             return;
         };
@@ -1124,12 +1134,20 @@ impl App {
         }
         let rp = self.repaint.clone();
         let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || rp());
-        match ScreenCapturer::start(&source, self.stream_preset, video_tx, repaint) {
+        match ScreenCapturer::start(
+            &source,
+            self.stream_preset,
+            self.share_with_audio,
+            video_tx,
+            audio_tx,
+            repaint,
+        ) {
             Ok(cap) => {
                 let title = cap.title.clone();
                 let width = cap.width;
                 let height = cap.height;
                 let fps = cap.preset.fps();
+                let with_audio = cap.with_audio;
                 self.capturer = Some(cap);
                 self.video_tex = None;
                 self.stage_focus = Some(StageFocus::Mine);
@@ -1142,7 +1160,11 @@ impl App {
                     height,
                     fps,
                 });
-                self.toast("Você está ao vivo! A galera já pode assistir na ligação.");
+                self.toast(if with_audio {
+                    "Ao vivo com som do sistema (sem eco do Covil)!"
+                } else {
+                    "Você está ao vivo! A galera já pode assistir na ligação."
+                });
             }
             Err(e) => {
                 self.toast(format!("Não consegui iniciar a transmissão: {e:#}"));
@@ -1179,9 +1201,27 @@ impl App {
         self.decoder = Some(VideoDecoder::spawn(streamer_id, repaint));
         self.video_tex = None;
         self.stage_focus = Some(StageFocus::Watch(streamer_id));
+        if let Some(v) = &self.voice {
+            v.send(AudioCmd::UserVolume(STREAM_AUDIO_ID, self.stream_volume));
+        }
         self.send(ClientMsg::WatchStream {
             streamer_id: Some(streamer_id),
         });
+    }
+
+    pub fn set_stream_volume(&mut self, vol: f32) {
+        self.stream_volume = vol.clamp(0.0, 2.0);
+        if let Some(v) = &self.voice {
+            v.send(AudioCmd::UserVolume(STREAM_AUDIO_ID, self.stream_volume));
+        }
+    }
+
+    pub fn set_stage_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        self.stage_full = on;
+        if self.os_fullscreen != on {
+            self.os_fullscreen = on;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        }
     }
 
     pub fn close_watch(&mut self) {

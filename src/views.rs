@@ -840,63 +840,93 @@ impl App {
             }
         }
 
-        let rail_fill = crate::theme::shade(theme.sidebar, -6);
-        egui::SidePanel::left("servers")
-            .exact_width(72.0)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(egui::Frame::NONE.fill(rail_fill))
-            .show(ctx, |ui| self.ui_servers(ui, &theme));
-        egui::SidePanel::left("channels")
-            .exact_width(244.0)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(egui::Frame::NONE.fill(theme.sidebar()))
-            .show(ctx, |ui| self.ui_channels(ui, &theme));
+        // Atalhos de tela cheia real (Esc sai, F11 alterna quando a ligação está aberta).
+        let call_vis = self.call_visible();
+        if self.os_fullscreen && (!call_vis || !self.stage_full) {
+            self.set_stage_fullscreen(ctx, false);
+        }
+        if self.stage_full && call_vis && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.set_stage_fullscreen(ctx, false);
+        } else if call_vis && ctx.input(|i| i.key_pressed(Key::F11)) {
+            self.set_stage_fullscreen(ctx, !self.stage_full);
+        }
+        let true_full = self.stage_full && call_vis;
 
-        let wide_enough = ctx.screen_rect().width() >= 1020.0;
-        let show_members = self.conn.is_some()
-            && self.sidebar_members
-            && !self.stage_full
-            && (wide_enough || !self.call_visible());
-        if show_members {
-            egui::SidePanel::right("members")
-                .default_width(230.0)
+        if !true_full {
+            let rail_fill = crate::theme::shade(theme.sidebar, -6);
+            egui::SidePanel::left("servers")
+                .exact_width(72.0)
+                .resizable(false)
                 .show_separator_line(false)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(theme.sidebar())
-                        .inner_margin(Margin::same(12)),
-                )
-                .show(ctx, |ui| self.ui_members(ui, &theme));
+                .frame(egui::Frame::NONE.fill(rail_fill))
+                .show(ctx, |ui| self.ui_servers(ui, &theme));
+            egui::SidePanel::left("channels")
+                .exact_width(244.0)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE.fill(theme.sidebar()))
+                .show(ctx, |ui| self.ui_channels(ui, &theme));
+
+            let wide_enough = ctx.screen_rect().width() >= 1020.0;
+            let show_members = self.conn.is_some()
+                && self.sidebar_members
+                && (wide_enough || !call_vis);
+            if show_members {
+                egui::SidePanel::right("members")
+                    .default_width(230.0)
+                    .show_separator_line(false)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(theme.sidebar())
+                            .inner_margin(Margin::same(12)),
+                    )
+                    .show(ctx, |ui| self.ui_members(ui, &theme));
+            }
         }
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(theme.background())
+                    .fill(if true_full {
+                        Color32::BLACK
+                    } else {
+                        theme.background()
+                    })
                     .inner_margin(Margin::same(0)),
             )
             .show(ctx, |ui| {
                 if self.conn.is_some() {
-                    self.ui_chat_header(ui, &theme);
-                    if self.call_visible() {
+                    if !true_full {
+                        self.ui_chat_header(ui, &theme);
+                    }
+                    if call_vis {
                         let avail = ui.available_height();
-                        let h = if self.stage_full {
+                        let target_h = if true_full {
                             avail
                         } else {
                             (avail * self.stage_frac).clamp(220.0, (avail - 160.0).max(220.0))
                         };
+                        let h = if true_full {
+                            avail
+                        } else {
+                            crate::views_call::anim(ctx, "stage-h", target_h, 0.20).max(220.0)
+                        };
                         self.ui_call(ui, &theme, h);
-                        if !self.stage_full {
+                        if !true_full {
                             // divisória arrastável entre a ligação e o chat
                             let (r, resp) = ui.allocate_exact_size(
                                 Vec2::new(ui.available_width(), 8.0),
                                 Sense::drag(),
                             );
                             let hov = resp.hovered() || resp.dragged();
+                            let bar_w = crate::views_call::anim(
+                                ctx,
+                                "stage-div",
+                                if hov { 72.0 } else { 46.0 },
+                                0.14,
+                            );
                             ui.painter().rect_filled(
-                                egui::Rect::from_center_size(r.center(), Vec2::new(46.0, 4.0)),
+                                egui::Rect::from_center_size(r.center(), Vec2::new(bar_w, 4.0)),
                                 CornerRadius::same(2),
                                 if hov {
                                     theme.accent()
@@ -914,13 +944,31 @@ impl App {
                             }
                         }
                     }
-                    if !self.stage_full || !self.call_visible() {
+                    if !true_full {
                         self.ui_chat(ui, &theme);
                     }
                 } else {
                     self.ui_home(ui, &theme);
                 }
             });
+
+        // Fundo escurecido suave atrás de modais abertos.
+        let modal_open = !matches!(self.modal, Modal::None);
+        let scrim = crate::views_call::anim(ctx, "modal-scrim", modal_open as u8 as f32, 0.16);
+        if scrim > 0.01 {
+            let sr = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("modal_scrim"))
+                .order(egui::Order::Middle)
+                .fixed_pos(sr.min)
+                .interactable(false)
+                .show(ctx, |ui| {
+                    ui.painter().rect_filled(
+                        sr,
+                        CornerRadius::ZERO,
+                        Color32::from_black_alpha((scrim * 145.0) as u8),
+                    );
+                });
+        }
 
         self.ui_modals(ctx, &theme);
 

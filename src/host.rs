@@ -400,27 +400,48 @@ async fn handle_conn(sh: Arc<Shared>, conn: Connection) -> Result<()> {
         }
     });
 
-    // Voz: datagramas são repassados (como um mini-SFU).
+    // Voz e áudio da transmissão de tela: datagramas QUIC repassados (mini-SFU sem atraso).
     let sh_v = sh.clone();
     let conn_v = conn.clone();
     let voice = tokio::spawn(async move {
         while let Ok(data) = conn_v.read_datagram().await {
-            if data.len() < 3 || data.len() > 1400 {
+            if data.len() < 4 || data.len() > 1400 {
                 continue;
             }
+            let kind = data[0];
+            let payload = &data[1..];
             let members = sh_v.members.lock();
             let Some(me) = members.get(&id) else { break };
-            if !me.info.in_voice || me.info.muted {
-                continue;
-            }
-            let mut out = Vec::with_capacity(data.len() + 4);
-            out.extend_from_slice(&id.to_le_bytes());
-            out.extend_from_slice(&data);
-            let out = bytes::Bytes::from(out);
-            for (oid, m) in members.iter() {
-                if *oid != id && m.info.in_voice && !m.info.deafened {
-                    let _ = m.conn.send_datagram(out.clone());
+            match kind {
+                DGRAM_VOICE => {
+                    if !me.info.in_voice || me.info.muted {
+                        continue;
+                    }
+                    let mut out = Vec::with_capacity(payload.len() + 4);
+                    out.extend_from_slice(&id.to_le_bytes());
+                    out.extend_from_slice(payload);
+                    let out = bytes::Bytes::from(out);
+                    for (oid, m) in members.iter() {
+                        if *oid != id && m.info.in_voice && !m.info.deafened {
+                            let _ = m.conn.send_datagram(out.clone());
+                        }
+                    }
                 }
+                DGRAM_STREAM_AUDIO => {
+                    if me.info.live.is_none() {
+                        continue;
+                    }
+                    let mut out = Vec::with_capacity(payload.len() + 4);
+                    out.extend_from_slice(&STREAM_AUDIO_ID.to_le_bytes());
+                    out.extend_from_slice(payload);
+                    let out = bytes::Bytes::from(out);
+                    for (oid, m) in members.iter() {
+                        if *oid != id && m.watching == Some(id) && !m.info.deafened {
+                            let _ = m.conn.send_datagram(out.clone());
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     });

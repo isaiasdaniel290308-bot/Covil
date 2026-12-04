@@ -1,6 +1,6 @@
 [package]
 name = "covil"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Covil: chat, voz e transmissão de tela P2P para jogar com os amigos. Conta 100% local."
 license = "MIT"
@@ -36,11 +36,12 @@ sha2 = "0.10"
 symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "mkv", "mp3", "ogg", "vorbis", "flac", "wav", "pcm"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process", "fs"] }
 ureq = "2"
+wasapi = "0.28"
 windows-capture = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true

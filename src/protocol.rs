@@ -7,10 +7,14 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 pub const ALPN: &[u8] = b"covil/2";
 /// Id reservado para o bot de música na sala de voz.
 pub const BOT_ID: u32 = u32::MAX;
+/// Id reservado para o áudio da transmissão de tela (sistema excluindo o Covil).
+pub const STREAM_AUDIO_ID: u32 = u32::MAX - 1;
+pub const DGRAM_VOICE: u8 = 0;
+pub const DGRAM_STREAM_AUDIO: u8 = 1;
 /// "Chave" das mensagens do bot (não é uma chave real).
 pub const BOT_KEY: UserKey = [0xB0; 32];
 /// Limite de um quadro de controle (perfil com avatar, emoji, etc.).

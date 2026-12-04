@@ -63,6 +63,7 @@ pub struct VoicePacket {
 pub struct ClientHandle {
     pub cmd: mpsc::UnboundedSender<NetCommand>,
     pub voice: mpsc::UnboundedSender<Vec<u8>>,
+    pub stream_audio: mpsc::UnboundedSender<Vec<u8>>,
     pub video: mpsc::Sender<crate::screen::VideoPacket>,
 }
 
@@ -85,12 +86,14 @@ pub fn connect(
 ) -> ClientHandle {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (voice_tx, voice_rx) = mpsc::unbounded_channel();
+    let (saudio_tx, saudio_rx) = mpsc::unbounded_channel();
     let (video_tx, video_rx) = mpsc::channel(4);
     rt.spawn(async move {
         let ev = events.clone();
         let rp = repaint.clone();
         let reason = match run(
-            invite, key, profile, events, voice_out, video_out, repaint, cmd_rx, voice_rx, video_rx,
+            invite, key, profile, events, voice_out, video_out, repaint, cmd_rx, voice_rx,
+            saudio_rx, video_rx,
         )
         .await
         {
@@ -103,6 +106,7 @@ pub fn connect(
     ClientHandle {
         cmd: cmd_tx,
         voice: voice_tx,
+        stream_audio: saudio_tx,
         video: video_tx,
     }
 }
@@ -140,6 +144,7 @@ async fn run(
     repaint: Repaint,
     mut cmd_rx: mpsc::UnboundedReceiver<NetCommand>,
     mut voice_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut saudio_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     mut video_rx: mpsc::Receiver<crate::screen::VideoPacket>,
 ) -> Result<()> {
     let emit = {
@@ -278,6 +283,7 @@ async fn run(
     });
 
     let mut seq: u16 = 0;
+    let mut aseq: u16 = 0;
     let mut ping = tokio::time::interval(Duration::from_secs(10));
     let result: Result<()> = loop {
         tokio::select! {
@@ -285,10 +291,19 @@ async fn run(
                 break Err(anyhow!(r.unwrap_or_else(|_| "A conexão caiu.".into())));
             }
             Some(pkt) = voice_rx.recv() => {
-                let mut d = Vec::with_capacity(pkt.len() + 2);
+                let mut d = Vec::with_capacity(pkt.len() + 3);
+                d.push(DGRAM_VOICE);
                 d.extend_from_slice(&seq.to_le_bytes());
                 d.extend_from_slice(&pkt);
                 seq = seq.wrapping_add(1);
+                let _ = conn.send_datagram(bytes::Bytes::from(d));
+            }
+            Some(pkt) = saudio_rx.recv() => {
+                let mut d = Vec::with_capacity(pkt.len() + 3);
+                d.push(DGRAM_STREAM_AUDIO);
+                d.extend_from_slice(&aseq.to_le_bytes());
+                d.extend_from_slice(&pkt);
+                aseq = aseq.wrapping_add(1);
                 let _ = conn.send_datagram(bytes::Bytes::from(d));
             }
             _ = ping.tick() => {
