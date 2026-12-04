@@ -23,10 +23,21 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/covil.exe dist/Covil.exe
+      - name: Criar instalador (Covil-Setup.exe)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { "0.2.0" }
+          & $iscc "/DMyAppVersion=$ver" installer\covil.iss
       - uses: actions/upload-artifact@v6
         with:
           name: Covil-Windows
-          path: dist/Covil.exe
+          path: |
+            dist/Covil-Setup.exe
+            dist/Covil.exe
 
   linux:
     runs-on: ubuntu-latest
@@ -64,5 +75,6 @@ jobs:
           name: Covil ${{ github.ref_name }}
           body_path: .github/release-notes.md
           files: |
+            dist/Covil-Setup.exe
             dist/Covil.exe
             dist/Covil-linux-x64

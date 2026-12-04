@@ -133,8 +133,21 @@ pub fn live_badge(ui: &mut egui::Ui, small: bool) {
         galley,
         Color32::WHITE,
     );
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(60));
+    if ui.ctx().input(|i| i.focused) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(80));
+    }
+}
+
+fn is_speaking(voice: Option<&crate::voice::VoiceEngine>, my_id: u32, id: u32) -> bool {
+    let Some(v) = voice else { return false };
+    let st = v.status.lock();
+    if my_id == id {
+        return st.self_speaking;
+    }
+    st.speaking
+        .get(&id)
+        .is_some_and(|t| t.elapsed().as_millis() < 300)
 }
 
 fn section(ui: &mut egui::Ui, theme: &Theme, text: &str) {
@@ -735,14 +748,14 @@ impl App {
         let c = self.conn.as_ref().unwrap();
         let in_voice = c.in_voice;
         let my_id = c.my_id;
-        let voice: Vec<MemberInfo> = c.members.values().filter(|m| m.in_voice).cloned().collect();
-        let lives: Vec<MemberInfo> = c
+        let voice_ids: Vec<u32> = c.members.values().filter(|m| m.in_voice).map(|m| m.id).collect();
+        let live_ids: Vec<u32> = c
             .members
             .values()
             .filter(|m| m.live.is_some())
-            .cloned()
+            .map(|m| m.id)
             .collect();
-        let dj = c.music.current.clone();
+        let dj_title: Option<String> = c.music.current.as_ref().map(|t| t.title.clone());
 
         // barra de cima
         let top = Rect::from_min_size(
@@ -751,6 +764,7 @@ impl App {
         );
         let mut close_focus = false;
         let mut toggle_full = false;
+        let mut new_watch_vol: Option<f32> = None;
         {
             let mut tui = ui.new_child(
                 egui::UiBuilder::new()
@@ -761,8 +775,9 @@ impl App {
                 Some(f) => {
                     let (who, title) = match f {
                         StageFocus::Mine => ("Sua tela".to_string(), self.piik_post_title.clone()),
-                        StageFocus::Watch(u) => lives
+                        StageFocus::Watch(u) => live_ids
                             .iter()
+                            .filter_map(|id| c.members.get(id))
                             .find(|m| m.live.as_ref().is_some_and(|l| &l.url == u))
                             .map(|m| {
                                 (
@@ -779,34 +794,36 @@ impl App {
                             .color(Color32::WHITE),
                     );
                     if !title.is_empty() {
-                        tui.label(
-                            RichText::new(title)
-                                .small()
-                                .color(Color32::from_white_alpha(150)),
+                        tui.add(
+                            egui::Label::new(
+                                RichText::new(title)
+                                    .small()
+                                    .color(Color32::from_white_alpha(150)),
+                            )
+                            .truncate(),
                         );
                     }
                 }
                 None => {
                     tui.label(RichText::new("🔊").color(GREEN));
                     tui.label(
-                        RichText::new(format!("Sala de voz • {} na ligação", voice.len()))
+                        RichText::new(format!("Sala de voz • {} na ligação", voice_ids.len()))
                             .font(bold_font(14.0))
                             .color(Color32::WHITE),
                     );
                 }
             }
             tui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let full_icon = if self.stage_full { "🗗" } else { "⛶" };
+                let full_label = if self.stage_full {
+                    "Mostrar chat"
+                } else {
+                    "Tela cheia"
+                };
                 if ui
                     .add(
-                        egui::Button::new(RichText::new(full_icon).color(Color32::WHITE))
+                        egui::Button::new(RichText::new(full_label).small().color(Color32::WHITE))
                             .frame(false),
                     )
-                    .on_hover_text(if self.stage_full {
-                        "Mostrar o chat"
-                    } else {
-                        "Ligação em tela cheia"
-                    })
                     .clicked()
                 {
                     toggle_full = true;
@@ -815,7 +832,7 @@ impl App {
                     && ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Fechar transmissão")
+                                RichText::new("Fechar tela")
                                     .small()
                                     .color(Color32::WHITE),
                             )
@@ -828,9 +845,9 @@ impl App {
                 if matches!(self.stage_focus, Some(StageFocus::Watch(_))) {
                     let mut v = self.watch_volume;
                     let r = ui.add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false));
-                    ui.label(RichText::new("🔈").color(Color32::WHITE));
+                    ui.label(RichText::new("Vol").small().color(Color32::from_white_alpha(180)));
                     if r.changed() {
-                        self.set_watch_volume(v);
+                        new_watch_vol = Some(v);
                     }
                 }
             });
@@ -849,27 +866,30 @@ impl App {
         let mut open_profile: Option<u32> = None;
         let mut open_music = false;
 
-        // tiles: pessoas + transmissões + DJ
+        // tiles: pessoas + transmissões + DJ (apenas IDs, sem clonar perfis/avatares por frame)
         enum Tile {
-            Person(MemberInfo),
-            Stream(MemberInfo),
+            Person(u32),
+            Stream(u32),
             Dj,
         }
         let mut tiles: Vec<Tile> = Vec::new();
-        for m in &lives {
+        for &id in &live_ids {
+            let Some(m) = c.members.get(&id) else {
+                continue;
+            };
             let focused = match &self.stage_focus {
                 Some(StageFocus::Mine) => m.id == my_id,
                 Some(StageFocus::Watch(u)) => m.live.as_ref().is_some_and(|l| &l.url == u),
                 None => false,
             };
             if !focused {
-                tiles.push(Tile::Stream(m.clone()));
+                tiles.push(Tile::Stream(id));
             }
         }
-        for m in &voice {
-            tiles.push(Tile::Person(m.clone()));
+        for &id in &voice_ids {
+            tiles.push(Tile::Person(id));
         }
-        if dj.is_some() {
+        if dj_title.is_some() {
             tiles.push(Tile::Dj);
         }
 
@@ -1010,29 +1030,33 @@ impl App {
                 let rect = Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(tw, th));
                 // entrada animada
                 let key = match tile {
-                    Tile::Person(m) => format!("tile-p-{}", m.id),
-                    Tile::Stream(m) => format!("tile-s-{}", m.id),
+                    Tile::Person(id) => format!("tile-p-{id}"),
+                    Tile::Stream(id) => format!("tile-s-{id}"),
                     Tile::Dj => "tile-dj".into(),
                 };
                 let born = ctx.data_mut(|d| {
                     *d.get_temp_mut_or_insert_with(egui::Id::new((&key, "born")), Instant::now)
                 });
-                let e = (born.elapsed().as_secs_f32() / 0.3).min(1.0) * appear;
+                let e = (born.elapsed().as_secs_f32() / 0.22).min(1.0) * appear;
                 let e = 1.0 - (1.0 - e).powi(3);
                 if e < 1.0 {
                     ctx.request_repaint();
                 }
-                let rect = Rect::from_center_size(rect.center(), rect.size() * (0.92 + 0.08 * e));
-                let hovered_now = ui.rect_contains_pointer(rect);
-                let clicked = hovered_now && ui.input(|i| i.pointer.primary_clicked());
+                let rect = Rect::from_center_size(rect.center(), rect.size() * (0.94 + 0.06 * e));
+                let tile_resp = ui.interact(rect, ui.id().with((&key, "hit")), Sense::click());
+                let hovered_now = tile_resp.hovered();
+                let clicked = tile_resp.clicked();
                 if hovered_now {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 let hov = anim(&ctx, (&key, "hov"), hovered_now as u8 as f32, 0.12);
                 let alpha = e;
                 match tile {
-                    Tile::Person(m) => {
-                        let speaking = self.speaking(m.id);
+                    Tile::Person(id) => {
+                        let Some(m) = c.members.get(id) else {
+                            continue;
+                        };
+                        let speaking = is_speaking(self.voice.as_ref(), my_id, m.id);
                         let sp = anim(&ctx, (&key, "sp"), speaking as u8 as f32, 0.12);
                         let top_c = rgb(m.profile.banner_top).gamma_multiply(0.55);
                         let bot_c = rgb(m.profile.banner_bottom).gamma_multiply(0.30);
@@ -1071,7 +1095,9 @@ impl App {
                                     ),
                                 );
                             }
-                            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+                            if self.focused {
+                                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                            }
                         }
                         let mut aui = ui.new_child(
                             egui::UiBuilder::new()
@@ -1117,8 +1143,13 @@ impl App {
                             open_profile = Some(m.id);
                         }
                     }
-                    Tile::Stream(m) => {
-                        let l = m.live.clone().unwrap();
+                    Tile::Stream(id) => {
+                        let Some(m) = c.members.get(id) else {
+                            continue;
+                        };
+                        let Some(l) = m.live.as_ref() else {
+                            continue;
+                        };
                         let p = ui.painter();
                         p.rect_filled(
                             rect,
@@ -1181,7 +1212,7 @@ impl App {
                         }
                     }
                     Tile::Dj => {
-                        let speaking = self.speaking(BOT_ID);
+                        let speaking = is_speaking(self.voice.as_ref(), my_id, BOT_ID);
                         let sp = anim(&ctx, (&key, "sp"), speaking as u8 as f32, 0.12);
                         let p = ui.painter();
                         p.rect_filled(
@@ -1214,10 +1245,10 @@ impl App {
                                 GOLD,
                             );
                         }
-                        if sp > 0.0 {
-                            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+                        if sp > 0.0 && self.focused {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(50));
                         }
-                        let title = dj.as_ref().map(|t| t.title.clone()).unwrap_or_default();
+                        let title = dj_title.as_deref().unwrap_or_default();
                         let pill = Rect::from_min_size(
                             rect.left_bottom() + Vec2::new(8.0, -26.0),
                             Vec2::new(rect.width() - 16.0, 20.0),
@@ -1372,6 +1403,9 @@ impl App {
         // aplica
         self.stage_rect_host = host_rect;
         self.stage_rect_watch = watch_rect;
+        if let Some(v) = new_watch_vol {
+            self.set_watch_volume(v);
+        }
         if toggle_full {
             self.stage_full = !self.stage_full;
         }
@@ -1413,7 +1447,9 @@ impl App {
     /// Posiciona (ou esconde) os navegadores embutidos depois de desenhar tudo.
     pub fn place_stages(&mut self, ctx: &egui::Context) {
         let zoom = ctx.zoom_factor();
-        let blocked = !matches!(self.modal, Modal::None) || ctx.is_context_menu_open();
+        let blocked = !matches!(self.modal, Modal::None)
+            || ctx.is_context_menu_open()
+            || ctx.memory(|m| m.any_popup_open());
         let scale = |r: Option<Rect>| -> Option<Rect> {
             if blocked {
                 return None;

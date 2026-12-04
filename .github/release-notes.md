@@ -1,9 +1,9 @@
 ## Como instalar (Windows)
 
-1. Baixe o **Covil.exe** aqui embaixo, em *Assets*.
-2. Abra o arquivo. Não precisa instalar nada.
-3. Se aparecer **"O Windows protegeu o computador"**, clique em **Mais informações** → **Executar assim mesmo**. O aviso aparece porque o Covil é novo e não tem assinatura digital paga; o código está todo aqui no GitHub.
-4. Na primeira vez, o Firewall do Windows pergunta se o Covil pode usar a rede: clique em **Permitir**.
+1. Baixe o **`Covil-Setup.exe`** aqui embaixo, em *Assets* *(recomendado — cria atalho na Área de Trabalho e no Menu Iniciar, sem precisar de senha de administrador)*.
+   - Se preferir não instalar, você também pode baixar o **`Covil.exe`** portátil e abrir direto.
+2. Se aparecer **"O Windows protegeu o computador"**, clique em **Mais informações** → **Executar assim mesmo**. O aviso aparece porque o Covil é novo e não tem assinatura digital paga; o código está todo aberto aqui no GitHub.
+3. Na primeira vez, o Firewall do Windows pergunta se o Covil pode usar a rede: clique em **Permitir**.
 
 Ao abrir, um guia rápido explica tudo. Ele pode ser reaberto no botão **?** no topo do chat.
 

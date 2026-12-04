@@ -274,15 +274,18 @@ fn message_ui(
     actions: &mut Vec<Action>,
 ) {
     let author = conn.member_by_key(&msg.author_key);
-    let profile = if msg.author_key == BOT_KEY {
-        dj_profile()
+    let fallback: Option<Profile>;
+    let profile: &Profile = if msg.author_key == BOT_KEY {
+        fallback = Some(dj_profile());
+        fallback.as_ref().unwrap()
+    } else if let Some(a) = author {
+        &a.profile
     } else {
-        author
-            .map(|a| a.profile.clone())
-            .unwrap_or_else(|| Profile {
-                display_name: msg.author_name.clone(),
-                ..Profile::default()
-            })
+        fallback = Some(Profile {
+            display_name: msg.author_name.clone(),
+            ..Profile::default()
+        });
+        fallback.as_ref().unwrap()
     };
     let mine = &msg.author_key == my_key;
     let avatar_size = if theme.compact_messages { 26.0 } else { 40.0 };
@@ -293,7 +296,7 @@ fn message_ui(
                 if grouped {
                     ui.add_space(avatar_size + 16.0);
                 } else {
-                    let r = avatar(ui, tex, theme, &profile, avatar_size, false, false);
+                    let r = avatar(ui, tex, theme, profile, avatar_size, false, false);
                     if r.clicked() {
                         actions.push(Action::Profile(msg.author_key));
                     }
@@ -859,7 +862,12 @@ impl App {
             .frame(egui::Frame::NONE.fill(theme.sidebar()))
             .show(ctx, |ui| self.ui_channels(ui, &theme));
 
-        if self.conn.is_some() && self.sidebar_members && !self.stage_full {
+        let wide_enough = ctx.screen_rect().width() >= 1020.0;
+        let show_members = self.conn.is_some()
+            && self.sidebar_members
+            && !self.stage_full
+            && (wide_enough || !self.call_visible());
+        if show_members {
             egui::SidePanel::right("members")
                 .default_width(230.0)
                 .show_separator_line(false)
@@ -1319,7 +1327,12 @@ impl App {
                     if ui.button("🎵 DJ").clicked() {
                         self.modal = Modal::Music;
                     }
-                    if ui.button("📺 Transmitir").on_hover_text("Mostrar sua tela na ligação").clicked() {
+                    if !call_visible
+                        && ui
+                            .button("📺 Transmitir")
+                            .on_hover_text("Mostrar sua tela na ligação")
+                            .clicked()
+                    {
                         share = true;
                     }
                     if let Some(k) = &hosted {
@@ -1373,19 +1386,59 @@ impl App {
             return;
         }
 
-        // ----- compositor (rodapé) -----
-        let composer_h =
-            74.0 + if self.reply_to.is_some() || self.editing.is_some() {
-                22.0
-            } else {
-                0.0
-            } + self.transfers.len() as f32 * 22.0;
-        let avail = ui.available_height() - composer_h;
+        // ----- compositor + digitação + transferências fixos no rodapé -----
+        egui::TopBottomPanel::bottom("chat_bottom_bar")
+            .frame(egui::Frame::NONE.fill(theme.background()))
+            .show_separator_line(false)
+            .show_inside(ui, |ui| {
+                let c = self.conn.as_ref().unwrap();
+                let typing: Vec<String> = c
+                    .typing
+                    .keys()
+                    .filter(|id| **id != c.my_id)
+                    .filter_map(|id| c.members.get(id).map(|m| m.profile.display_name.clone()))
+                    .collect();
+                if !typing.is_empty() || !self.transfers.is_empty() {
+                    egui::Frame::NONE
+                        .inner_margin(Margin::symmetric(14, 2))
+                        .show(ui, |ui| {
+                            if !typing.is_empty() {
+                                let t = match typing.len() {
+                                    1 => format!("{} está digitando…", typing[0]),
+                                    _ => format!("{} estão digitando…", typing.join(", ")),
+                                };
+                                ui.label(RichText::new(t).small().color(theme.muted()));
+                            }
+                            for t in self.transfers.values() {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} {}",
+                                            if t.upload { "⬆" } else { "⬇" },
+                                            t.name
+                                        ))
+                                        .small(),
+                                    );
+                                    let f = if t.total > 0 {
+                                        t.done as f32 / t.total as f32
+                                    } else {
+                                        0.0
+                                    };
+                                    ui.add(
+                                        egui::ProgressBar::new(f)
+                                            .desired_width(200.0)
+                                            .show_percentage(),
+                                    );
+                                });
+                            }
+                        });
+                }
+                self.ui_composer(ui, theme);
+            });
 
         // ----- mensagens -----
         let c = self.conn.as_ref().unwrap();
         ScrollArea::vertical()
-            .max_height(avail.max(80.0))
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
@@ -1396,7 +1449,7 @@ impl App {
                         if c.messages.is_empty() {
                             ui.label(
                                 RichText::new(format!(
-                                    "Este é o começo de #{}. Diga oi! 👋",
+                                    "Este é o começo de #{}. Diga oi!",
                                     c.room_name
                                 ))
                                 .color(theme.muted()),
@@ -1415,78 +1468,23 @@ impl App {
                             if !grouped {
                                 ui.add_space(if theme.compact_messages { 4.0 } else { 10.0 });
                             }
-                            let born = ui.ctx().data_mut(|d| {
-                                *d.get_temp_mut_or_insert_with(
-                                    egui::Id::new(("msg-born", m.id)),
-                                    std::time::Instant::now,
-                                )
-                            });
-                            let a = (born.elapsed().as_secs_f32() / 0.3).min(1.0);
-                            if a < 1.0 {
-                                ui.ctx().request_repaint();
-                            }
-                            ui.scope(|ui| {
-                                ui.set_opacity(0.15 + 0.85 * a);
-                                message_ui(
-                                    ui,
-                                    &mut self.tex,
-                                    theme,
-                                    c,
-                                    m,
-                                    grouped,
-                                    &my_key,
-                                    &self.downloaded,
-                                    &mut actions,
-                                );
-                            });
+                            message_ui(
+                                ui,
+                                &mut self.tex,
+                                theme,
+                                c,
+                                m,
+                                grouped,
+                                &my_key,
+                                &self.downloaded,
+                                &mut actions,
+                            );
                             prev = Some(m);
                         }
                         ui.add_space(6.0);
                     });
             });
 
-        // ----- digitação + transferências -----
-        egui::Frame::NONE
-            .inner_margin(Margin::symmetric(14, 2))
-            .show(ui, |ui| {
-                let typing: Vec<String> = c
-                    .typing
-                    .keys()
-                    .filter(|id| **id != c.my_id)
-                    .filter_map(|id| c.members.get(id).map(|m| m.profile.display_name.clone()))
-                    .collect();
-                let t = match typing.len() {
-                    0 => String::new(),
-                    1 => format!("{} está digitando…", typing[0]),
-                    _ => format!("{} estão digitando…", typing.join(", ")),
-                };
-                ui.label(RichText::new(t).small().color(theme.muted()));
-                for t in self.transfers.values() {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} {}",
-                                if t.upload { "⬆" } else { "⬇" },
-                                t.name
-                            ))
-                            .small(),
-                        );
-                        let f = if t.total > 0 {
-                            t.done as f32 / t.total as f32
-                        } else {
-                            0.0
-                        };
-                        ui.add(
-                            egui::ProgressBar::new(f)
-                                .desired_width(200.0)
-                                .show_percentage(),
-                        );
-                    });
-                }
-            });
-
-        // ----- caixa de texto -----
-        self.ui_composer(ui, theme);
         self.apply_actions(actions, ui.ctx());
     }
 
@@ -1517,9 +1515,7 @@ impl App {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if ui.button("📎").on_hover_text("Enviar arquivos (sem limite de tamanho)").clicked() {
-                            if let Some(files) = rfd::FileDialog::new().pick_files() {
-                                self.upload_files(files);
-                            }
+                            self.pick_files_async();
                         }
                         let id = egui::Id::new("composer");
                         let focused = ui.memory(|m| m.has_focus(id));
@@ -1530,48 +1526,58 @@ impl App {
                             egui::TextEdit::multiline(&mut self.composer)
                                 .id(id)
                                 .desired_rows(1)
-                                .desired_width(ui.available_width() - 44.0)
-                                .hint_text(format!("Conversar em #{room}  (Enter envia, Shift+Enter quebra linha)"))
+                                .desired_width((ui.available_width() - 114.0).max(80.0))
+                                .hint_text(format!("Conversar em #{room}"))
                                 .frame(false),
                         );
                         if self.composer.len() != before && self.last_typing.elapsed().as_secs() >= 3 {
                             self.last_typing = std::time::Instant::now();
                             self.send(ClientMsg::Typing);
                         }
-                        if enter {
-                            self.send_composer();
-                            r.request_focus();
-                        }
                         let pid = ui.make_persistent_id("emoji_popup");
                         let er = ui.button("😀");
                         if er.clicked() {
                             ui.memory_mut(|m| m.toggle_popup(pid));
                         }
-                        let emojis: Vec<CustomEmoji> = self.conn.as_ref().map(|c| c.emojis.values().cloned().collect()).unwrap_or_default();
+                        let has_text = !self.composer.trim().is_empty();
+                        let send_btn = if has_text {
+                            egui::Button::new(RichText::new("Enviar").color(Color32::WHITE))
+                                .fill(theme.accent())
+                        } else {
+                            egui::Button::new(RichText::new("Enviar").color(theme.muted()))
+                        };
+                        let send_clicked = ui.add_enabled(has_text, send_btn).clicked();
+                        if enter || send_clicked {
+                            self.send_composer();
+                            r.request_focus();
+                        }
                         let mut insert: Option<String> = None;
-                        egui::popup_above_or_below_widget(ui, pid, &er, egui::AboveOrBelow::Above, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-                            ui.set_width(300.0);
-                            if !emojis.is_empty() {
-                                ui.label(RichText::new("DESTE COVIL").small().strong());
-                                ui.horizontal_wrapped(|ui| {
-                                    for e in &emojis {
-                                        if let Some(t) = self.tex.get(&e.png) {
-                                            if ui.add(egui::ImageButton::new(egui::Image::new(&t).fit_to_exact_size(Vec2::splat(24.0)))).on_hover_text(format!(":{}:", e.name)).clicked() {
-                                                insert = Some(format!(":{}:", e.name));
+                        if ui.memory(|m| m.is_popup_open(pid)) {
+                            let emojis: Vec<CustomEmoji> = self.conn.as_ref().map(|c| c.emojis.values().cloned().collect()).unwrap_or_default();
+                            egui::popup_above_or_below_widget(ui, pid, &er, egui::AboveOrBelow::Above, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                                ui.set_width(300.0);
+                                if !emojis.is_empty() {
+                                    ui.label(RichText::new("Deste covil").small().strong());
+                                    ui.horizontal_wrapped(|ui| {
+                                        for e in &emojis {
+                                            if let Some(t) = self.tex.get(&e.png) {
+                                                if ui.add(egui::ImageButton::new(egui::Image::new(&t).fit_to_exact_size(Vec2::splat(24.0)))).on_hover_text(format!(":{}:", e.name)).clicked() {
+                                                    insert = Some(format!(":{}:", e.name));
+                                                }
                                             }
+                                        }
+                                    });
+                                    ui.separator();
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    for e in EMOJI_PICK {
+                                        if ui.button(RichText::new(e).size(18.0)).clicked() {
+                                            insert = Some(e.to_string());
                                         }
                                     }
                                 });
-                                ui.separator();
-                            }
-                            ui.horizontal_wrapped(|ui| {
-                                for e in EMOJI_PICK {
-                                    if ui.button(RichText::new(e).size(18.0)).clicked() {
-                                        insert = Some(e.to_string());
-                                    }
-                                }
                             });
-                        });
+                        }
                         if let Some(s) = insert {
                             self.composer.push_str(&s);
                         }

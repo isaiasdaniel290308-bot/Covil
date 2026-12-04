@@ -161,6 +161,8 @@ pub struct App {
     pub hosts: HashMap<String, RunningHost>,
     pub host_tx: Sender<(String, Result<HostHandle, String>)>,
     pub host_rx: Receiver<(String, Result<HostHandle, String>)>,
+    pub pick_files_tx: Sender<Vec<PathBuf>>,
+    pub pick_files_rx: Receiver<Vec<PathBuf>>,
     pub starting_hosts: Vec<String>,
 
     // interface
@@ -356,7 +358,7 @@ impl App {
         let (net_tx, net_rx) = crossbeam_channel::unbounded();
         let (voice_pkt_tx, voice_pkt_rx) = crossbeam_channel::bounded(512);
         let (host_tx, host_rx) = crossbeam_channel::unbounded();
-        crate::theme::Theme::default().apply(&ctx);
+        let (pick_files_tx, pick_files_rx) = crossbeam_channel::unbounded();
         let accounts = account::list_accounts();
         let login = if accounts.is_empty() {
             LoginStep::Create {
@@ -388,6 +390,8 @@ impl App {
             hosts: HashMap::new(),
             host_tx,
             host_rx,
+            pick_files_tx,
+            pick_files_rx,
             starting_hosts: Vec::new(),
             tex: Textures {
                 ctx: cc.egui_ctx.clone(),
@@ -852,6 +856,11 @@ impl App {
     // ---------------- eventos ----------------
 
     pub fn poll(&mut self) {
+        while let Ok(files) = self.pick_files_rx.try_recv() {
+            if !files.is_empty() {
+                self.upload_files(files);
+            }
+        }
         while let Ok((key, r)) = self.host_rx.try_recv() {
             self.starting_hosts.retain(|k| k != &key);
             match r {
@@ -1022,6 +1031,17 @@ impl App {
             self.send(ClientMsg::Chat { text, reply_to });
         }
         self.composer.clear();
+    }
+
+    pub fn pick_files_async(&self) {
+        let tx = self.pick_files_tx.clone();
+        let repaint = self.repaint.clone();
+        std::thread::spawn(move || {
+            if let Some(files) = rfd::FileDialog::new().pick_files() {
+                let _ = tx.send(files);
+                repaint();
+            }
+        });
     }
 
     pub fn upload_files(&mut self, paths: Vec<PathBuf>) {
@@ -1409,10 +1429,11 @@ impl eframe::App for App {
         let in_voice = self.conn.as_ref().is_some_and(|c| c.in_voice)
             || self.stage_host.is_some()
             || self.stage_watch.is_some();
-        ctx.request_repaint_after(if in_voice {
-            Duration::from_millis(80)
-        } else {
-            Duration::from_millis(700)
+        ctx.request_repaint_after(match (self.focused, in_voice) {
+            (true, true) => Duration::from_millis(80),
+            (true, false) => Duration::from_millis(700),
+            (false, true) => Duration::from_millis(300),
+            (false, false) => Duration::from_millis(1500),
         });
     }
 

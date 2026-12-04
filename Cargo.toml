@@ -1,6 +1,6 @@
 [package]
 name = "covil"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Covil: chat, voz e transmissão de tela P2P para jogar com os amigos. Conta 100% local."
 license = "MIT"
@@ -40,8 +40,8 @@ wry = "0.58"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "s"
+lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
