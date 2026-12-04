@@ -305,6 +305,7 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_encoder_thread(
     preset: StreamPreset,
     slot: Arc<FrameSlot>,
@@ -313,26 +314,14 @@ fn run_encoder_thread(
     force_keyframe: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     live_fps: Arc<AtomicU32>,
+    encoder_name: Arc<Mutex<String>>,
     repaint: Arc<dyn Fn() + Send + Sync>,
 ) {
-    let cfg = EncoderConfig::new()
-        .usage_type(UsageType::CameraVideoRealTime)
-        .rate_control_mode(RateControlMode::Bitrate)
-        .bitrate(BitRate::from_bps(preset.bitrate_bps()))
-        .max_frame_rate(FrameRate::from_hz(preset.fps() as f32))
-        .intra_frame_period(IntraFramePeriod::from_num_frames(preset.fps() as u32 * 2))
-        .complexity(Complexity::Low)
-        .num_threads(4)
-        .background_detection(false)
-        .adaptive_quantization(false)
-        .scene_change_detect(false)
-        .skip_frames(true);
-    let api = OpenH264API::from_source();
-    let Ok(mut encoder) = Encoder::with_api_config(api, cfg) else {
-        stopped.store(true, Ordering::Relaxed);
-        return;
-    };
+    let mut gpu_enc: Option<crate::gpu_enc::GpuH264Encoder> = None;
+    let mut gpu_failed = false;
+    let mut cpu_enc: Option<Encoder> = None;
 
+    let mut nv12_buf: Vec<u8> = Vec::new();
     let mut y_buf: Vec<u8> = Vec::new();
     let mut u_buf: Vec<u8> = Vec::new();
     let mut v_buf: Vec<u8> = Vec::new();
@@ -348,39 +337,31 @@ fn run_encoder_thread(
         }
         let (dst_w, dst_h) = target_dims(raw.width, raw.height, preset.max_height() as usize);
 
-        // Passada única fundida: redimensionamento + conversão RGBA -> YUV420 (zero alocação).
-        downscale_rgba_to_i420(
-            &raw.rgba,
-            raw.width,
-            raw.height,
-            dst_w,
-            dst_h,
-            &mut y_buf,
-            &mut u_buf,
-            &mut v_buf,
-        );
-
-        // Atualiza a prévia local no máximo a 20 FPS para não gastar GPU de quem está jogando.
-        if last_preview.elapsed() >= Duration::from_millis(50) {
+        // Prévia local nítida na resolução alvo (720p/1080p) a ~30 FPS — sem borrar em tela cheia!
+        if last_preview.elapsed() >= Duration::from_millis(30) {
             last_preview = Instant::now();
-            let (pw, ph) = target_dims(raw.width, raw.height, 480);
-            downscale_rgba(&raw.rgba, raw.width, raw.height, pw, ph, &mut preview_rgba);
+            let prev_slice: &[u8] = if dst_w == raw.width && dst_h == raw.height {
+                &raw.rgba
+            } else {
+                downscale_rgba(&raw.rgba, raw.width, raw.height, dst_w, dst_h, &mut preview_rgba);
+                &preview_rgba
+            };
             seq += 1;
             {
                 let mut pslot = preview.lock();
                 match pslot.as_mut() {
                     Some(f) => {
-                        f.width = pw;
-                        f.height = ph;
+                        f.width = dst_w;
+                        f.height = dst_h;
                         f.rgba.clear();
-                        f.rgba.extend_from_slice(&preview_rgba);
+                        f.rgba.extend_from_slice(prev_slice);
                         f.seq = seq;
                     }
                     None => {
                         *pslot = Some(DecodedFrame {
-                            width: pw,
-                            height: ph,
-                            rgba: preview_rgba.clone(),
+                            width: dst_w,
+                            height: dst_h,
+                            rgba: prev_slice.to_vec(),
                             seq,
                         });
                     }
@@ -389,42 +370,123 @@ fn run_encoder_thread(
             repaint();
         }
 
-        if force_keyframe.swap(false, Ordering::AcqRel) {
-            encoder.force_intra_frame();
+        let want_kf = force_keyframe.swap(false, Ordering::AcqRel);
+
+        // 1) Tenta usar o codificador H.264 da GPU (NVIDIA NVENC / AMD AMF / Intel QuickSync).
+        if !gpu_failed {
+            let need_init = gpu_enc
+                .as_ref()
+                .is_none_or(|g| g.dimensions() != (dst_w as u32, dst_h as u32));
+            if need_init {
+                gpu_enc = None;
+                match crate::gpu_enc::GpuH264Encoder::new(
+                    dst_w as u32,
+                    dst_h as u32,
+                    preset.fps() as u32,
+                    preset.bitrate_bps(),
+                ) {
+                    Ok(g) => {
+                        *encoder_name.lock() = g.badge.clone();
+                        gpu_enc = Some(g);
+                    }
+                    Err(_) => {
+                        gpu_failed = true;
+                    }
+                }
+            }
         }
 
-        let yuv = YUVSlices::new(
-            (&y_buf, &u_buf, &v_buf),
-            (dst_w, dst_h),
-            (dst_w, dst_w / 2, dst_w / 2),
-        );
-        let bs = match encoder.encode(&yuv) {
-            Ok(bs) => bs,
-            Err(_) => continue,
+        let encoded: Option<(Vec<u8>, bool)> = if let Some(g) = gpu_enc.as_mut() {
+            downscale_rgba_to_nv12(&raw.rgba, raw.width, raw.height, dst_w, dst_h, &mut nv12_buf);
+            match g.encode_nv12(&nv12_buf, want_kf) {
+                Ok(res) => res,
+                Err(_) => {
+                    // Driver recusou: cai automaticamente para OpenH264 na CPU sem encerrar a live.
+                    gpu_enc = None;
+                    gpu_failed = true;
+                    None
+                }
+            }
+        } else {
+            None
         };
-        let ftype = bs.frame_type();
-        if matches!(ftype, FrameType::Skip | FrameType::Invalid) {
-            continue;
-        }
-        let data = bs.to_vec();
-        if data.is_empty() {
-            continue;
-        }
-        let keyframe = matches!(ftype, FrameType::IDR | FrameType::I);
-        let pkt = VideoPacket {
-            from: 0,
-            keyframe,
-            width: dst_w as u16,
-            height: dst_h as u16,
-            data,
-        };
-        let _ = out_tx.try_send(pkt);
 
-        fps_count += 1;
-        if fps_win.elapsed() >= Duration::from_secs(1) {
-            live_fps.store(fps_count, Ordering::Relaxed);
-            fps_count = 0;
-            fps_win = Instant::now();
+        // 2) Fallback automático para OpenH264 multi-thread na CPU se a GPU não estiver disponível.
+        let encoded = if let Some(e) = encoded {
+            Some(e)
+        } else if gpu_failed {
+            if cpu_enc.is_none() {
+                let cfg = EncoderConfig::new()
+                    .usage_type(UsageType::CameraVideoRealTime)
+                    .rate_control_mode(RateControlMode::Bitrate)
+                    .bitrate(BitRate::from_bps(preset.bitrate_bps()))
+                    .max_frame_rate(FrameRate::from_hz(preset.fps() as f32))
+                    .intra_frame_period(IntraFramePeriod::from_num_frames(preset.fps() as u32 * 2))
+                    .complexity(Complexity::Low)
+                    .num_threads(4)
+                    .background_detection(false)
+                    .adaptive_quantization(false)
+                    .scene_change_detect(false)
+                    .skip_frames(true);
+                let api = OpenH264API::from_source();
+                if let Ok(e) = Encoder::with_api_config(api, cfg) {
+                    *encoder_name.lock() = "CPU • H.264".into();
+                    cpu_enc = Some(e);
+                }
+            }
+            if let Some(enc) = cpu_enc.as_mut() {
+                downscale_rgba_to_i420(
+                    &raw.rgba,
+                    raw.width,
+                    raw.height,
+                    dst_w,
+                    dst_h,
+                    &mut y_buf,
+                    &mut u_buf,
+                    &mut v_buf,
+                );
+                if want_kf {
+                    enc.force_intra_frame();
+                }
+                let yuv = YUVSlices::new(
+                    (&y_buf, &u_buf, &v_buf),
+                    (dst_w, dst_h),
+                    (dst_w, dst_w / 2, dst_w / 2),
+                );
+                enc.encode(&yuv).ok().and_then(|bs| {
+                    let ft = bs.frame_type();
+                    if matches!(ft, FrameType::Skip | FrameType::Invalid) {
+                        return None;
+                    }
+                    let data = bs.to_vec();
+                    if data.is_empty() {
+                        return None;
+                    }
+                    Some((data, matches!(ft, FrameType::IDR | FrameType::I)))
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((data, keyframe)) = encoded {
+            let pkt = VideoPacket {
+                from: 0,
+                keyframe,
+                width: dst_w as u16,
+                height: dst_h as u16,
+                data,
+            };
+            let _ = out_tx.try_send(pkt);
+
+            fps_count += 1;
+            if fps_win.elapsed() >= Duration::from_secs(1) {
+                live_fps.store(fps_count, Ordering::Relaxed);
+                fps_count = 0;
+                fps_win = Instant::now();
+            }
         }
     }
     live_fps.store(0, Ordering::Relaxed);
@@ -527,6 +589,7 @@ pub struct ScreenCapturer {
     pub force_keyframe: Arc<AtomicBool>,
     pub stopped: Arc<AtomicBool>,
     pub live_fps: Arc<AtomicU32>,
+    pub encoder_name: Arc<Mutex<String>>,
     pub title: String,
     pub preset: StreamPreset,
     pub with_audio: bool,
@@ -547,6 +610,7 @@ impl ScreenCapturer {
         let force_keyframe = Arc::new(AtomicBool::new(true));
         let stopped = Arc::new(AtomicBool::new(false));
         let live_fps = Arc::new(AtomicU32::new(0));
+        let encoder_name = Arc::new(Mutex::new("GPU".to_string()));
         let slot = Arc::new(FrameSlot::new());
         let (sw, sh) = source.dimensions();
         let (tw, th) = target_dims(
@@ -554,9 +618,15 @@ impl ScreenCapturer {
             sh.max(16) as usize,
             preset.max_height() as usize,
         );
-        let interval = Duration::from_nanos(1_000_000_000 / preset.fps().max(1) as u64);
+        // Margem anti-jitter: 12ms para 60 FPS (evita derrubar quadros de monitores 60Hz para 30 FPS!),
+        // 28ms para 30 FPS. E deixamos o WGC entregar no ritmo natural do monitor (Default).
+        let min_interval = if preset.fps() >= 55 {
+            Duration::from_millis(12)
+        } else {
+            Duration::from_millis(28)
+        };
         let flags = CaptureFlags {
-            min_interval: interval,
+            min_interval,
             slot: slot.clone(),
             stopped: stopped.clone(),
             repaint: repaint.clone(),
@@ -571,7 +641,7 @@ impl ScreenCapturer {
                     CursorCaptureSettings::WithCursor,
                     DrawBorderSettings::WithoutBorder,
                     SecondaryWindowSettings::Default,
-                    MinimumUpdateIntervalSettings::Custom(interval),
+                    MinimumUpdateIntervalSettings::Default,
                     DirtyRegionSettings::Default,
                     ColorFormat::Rgba8,
                     flags,
@@ -586,7 +656,7 @@ impl ScreenCapturer {
                     CursorCaptureSettings::WithCursor,
                     DrawBorderSettings::WithoutBorder,
                     SecondaryWindowSettings::Default,
-                    MinimumUpdateIntervalSettings::Custom(interval),
+                    MinimumUpdateIntervalSettings::Default,
                     DirtyRegionSettings::Default,
                     ColorFormat::Rgba8,
                     flags,
@@ -596,18 +666,21 @@ impl ScreenCapturer {
             }
         };
 
-        // Thread dedicada de codificação H.264 (não trava a captura da GPU).
+        // Thread dedicada de codificação H.264 (GPU NVENC/AMF/Intel com fallback automático para CPU).
         {
             let slot_e = slot.clone();
             let prev_e = preview.clone();
             let kf_e = force_keyframe.clone();
             let stop_e = stopped.clone();
             let fps_e = live_fps.clone();
+            let enc_e = encoder_name.clone();
             let rp_e = repaint.clone();
             let _ = std::thread::Builder::new()
                 .name("covil-video-enc".into())
                 .spawn(move || {
-                    run_encoder_thread(preset, slot_e, out_tx, prev_e, kf_e, stop_e, fps_e, rp_e);
+                    run_encoder_thread(
+                        preset, slot_e, out_tx, prev_e, kf_e, stop_e, fps_e, enc_e, rp_e,
+                    );
                 });
         }
 
@@ -628,6 +701,7 @@ impl ScreenCapturer {
             force_keyframe,
             stopped,
             live_fps,
+            encoder_name,
             title: source.title().to_string(),
             preset,
             with_audio,
@@ -642,6 +716,10 @@ impl ScreenCapturer {
 
     pub fn current_fps(&self) -> u32 {
         self.live_fps.load(Ordering::Relaxed)
+    }
+
+    pub fn encoder_badge(&self) -> String {
+        self.encoder_name.lock().clone()
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -759,6 +837,54 @@ pub fn target_dims(src_w: usize, src_h: usize, max_h: usize) -> (usize, usize) {
     let w = ((w / 8) * 8).max(16);
     let h = ((h / 2) * 2).max(16);
     (w, h)
+}
+
+/// Passada única fundida: redimensionamento + conversão RGBA8 -> NV12 (para GPU NVENC/AMF/Intel).
+fn downscale_rgba_to_nv12(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    dst: &mut Vec<u8>,
+) {
+    let y_len = dw * dh;
+    let total = y_len + dw * (dh / 2);
+    if dst.len() != total {
+        dst.resize(total, 128);
+    }
+    let (y_out, uv_out) = dst.split_at_mut(y_len);
+    let x_step = (sw << 16) / dw;
+    let y_step = (sh << 16) / dh;
+    let src_len = src.len();
+
+    for y in 0..dh {
+        let sy = (y * y_step) >> 16;
+        let srow = sy * sw * 4;
+        let yrow = y * dw;
+        let sample_uv = (y & 1) == 0;
+        let uvrow = (y >> 1) * dw;
+
+        for x in 0..dw {
+            let sx = (x * x_step) >> 16;
+            let si = srow + sx * 4;
+            if si + 3 >= src_len {
+                continue;
+            }
+            let r = src[si] as i32;
+            let g = src[si + 1] as i32;
+            let b = src[si + 2] as i32;
+            let luma = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            y_out[yrow + x] = luma.clamp(0, 255) as u8;
+
+            if sample_uv && (x & 1) == 0 {
+                let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+                let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+                uv_out[uvrow + x] = u.clamp(0, 255) as u8;
+                uv_out[uvrow + x + 1] = v.clamp(0, 255) as u8;
+            }
+        }
+    }
 }
 
 /// Passada única fundida: redimensionamento + conversão RGBA8 -> I420 (BT.601 inteiro rápido).

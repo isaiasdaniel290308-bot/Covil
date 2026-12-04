@@ -788,6 +788,9 @@ async fn reader_loop(
                     m.in_voice = in_voice;
                     m.muted = muted;
                     m.deafened = deafened;
+                    if !in_voice {
+                        m.live = None;
+                    }
                 });
             }
             ClientMsg::AddEmoji { name, png } => {

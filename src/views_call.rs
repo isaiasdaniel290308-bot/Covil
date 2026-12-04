@@ -768,15 +768,32 @@ impl App {
             .collect();
         let dj_title: Option<String> = c.music.current.as_ref().map(|t| t.title.clone());
 
-        // Em tela cheia com vídeo ativo, a barra de cima/baixo aparece suavemente ao mover o mouse nas bordas.
+        // Em tela cheia com vídeo ativo, a barra de cima/baixo aparece suavemente ao mover o mouse
+        // em qualquer lugar da tela e some após 2,5s parado.
         let fs_video = self.stage_full && self.stage_focus.is_some();
-        let pointer_near_hud = ctx.input(|i| {
-            i.pointer.hover_pos().is_some_and(|p| {
-                p.y < stage.top() + 72.0 || p.y > stage.bottom() - 96.0
-            })
-        });
+        let show_fs_hud = if fs_video {
+            let moved = ctx.input(|i| i.pointer.delta().length_sq() > 1.0);
+            let near_bar = ctx.input(|i| {
+                i.pointer.hover_pos().is_some_and(|p| {
+                    p.y < stage.top() + 72.0 || p.y > stage.bottom() - 96.0
+                })
+            });
+            let last_move = ctx.data_mut(|d| {
+                let id = egui::Id::new("fs-last-move");
+                if moved || near_bar {
+                    let now = Instant::now();
+                    d.insert_temp(id, now);
+                    now
+                } else {
+                    *d.get_temp_mut_or_insert_with(id, Instant::now)
+                }
+            });
+            near_bar || last_move.elapsed() < std::time::Duration::from_millis(2500)
+        } else {
+            true
+        };
         let hud_alpha = if fs_video {
-            anim(&ctx, "fs-hud", pointer_near_hud as u8 as f32, 0.18)
+            anim(&ctx, "fs-hud", show_fs_hud as u8 as f32, 0.18)
         } else {
             1.0
         };
@@ -808,7 +825,11 @@ impl App {
                                     } else {
                                         format!("{} FPS", cap.preset.fps())
                                     };
-                                    (cap.title.clone(), format!("{}p • {fps_txt}", cap.height))
+                                    let badge = cap.encoder_badge();
+                                    (
+                                        cap.title.clone(),
+                                        format!("{}p • {fps_txt} • {badge}", cap.height),
+                                    )
                                 })
                                 .unwrap_or_default();
                             ("Sua tela".to_string(), t, sp)

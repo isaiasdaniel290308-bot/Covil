@@ -15,6 +15,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=..\dist
 OutputBaseFilename=Covil-Setup
+SetupIconFile=..\src\assets\covil.ico
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern

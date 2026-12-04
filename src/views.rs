@@ -952,24 +952,6 @@ impl App {
                 }
             });
 
-        // Fundo escurecido suave atrás de modais abertos.
-        let modal_open = !matches!(self.modal, Modal::None);
-        let scrim = crate::views_call::anim(ctx, "modal-scrim", modal_open as u8 as f32, 0.16);
-        if scrim > 0.01 {
-            let sr = ctx.screen_rect();
-            egui::Area::new(egui::Id::new("modal_scrim"))
-                .order(egui::Order::Middle)
-                .fixed_pos(sr.min)
-                .interactable(false)
-                .show(ctx, |ui| {
-                    ui.painter().rect_filled(
-                        sr,
-                        CornerRadius::ZERO,
-                        Color32::from_black_alpha((scrim * 145.0) as u8),
-                    );
-                });
-        }
-
         self.ui_modals(ctx, &theme);
 
         // avisos

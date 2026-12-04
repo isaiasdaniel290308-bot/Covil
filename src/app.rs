@@ -796,6 +796,12 @@ impl App {
     }
 
     pub fn leave_voice(&mut self) {
+        if self.capturer.is_some() {
+            self.stop_stream();
+        }
+        self.close_watch();
+        self.stage_focus = None;
+        self.stage_full = false;
         let Some(c) = self.conn.as_mut() else { return };
         c.in_voice = false;
         let (m, d) = (c.muted, c.deafened);
