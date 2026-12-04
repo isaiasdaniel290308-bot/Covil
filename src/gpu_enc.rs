@@ -10,10 +10,10 @@
 
 use anyhow::{anyhow, bail, Result};
 use std::mem::ManuallyDrop;
-use windows::core::{Interface, GUID, VARIANT};
-use windows::Win32::Media::DirectShow::ICodecAPI;
+use windows::core::{Interface, GUID};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
+use windows::Win32::System::Variant::VARIANT;
 
 fn pack_u64(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | (lo as u64)
