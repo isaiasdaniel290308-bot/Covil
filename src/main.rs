@@ -12,11 +12,13 @@ mod netutil;
 mod piik;
 mod protocol;
 mod spotify;
+mod stage;
 #[cfg(test)]
 mod tests;
 mod theme;
 mod tools;
 mod views;
+mod views_call;
 mod views_music;
 mod voice;
 mod webwin;

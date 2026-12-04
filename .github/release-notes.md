@@ -14,11 +14,13 @@ Ao abrir, um guia rápido explica tudo. Ele pode ser reaberto no botão **?** no
 - Chat com reações, respostas, emojis próprios e arquivos sem limite de tamanho.
 - Sala de voz com aperte-para-falar, volume por amigo e soundboard.
 - **DJ Covil**: toca YouTube e playlists do Spotify na sala de voz (`/tocar`).
-- **Transmissão de tela** com o Piik, em janelas do próprio Covil. Quem assiste só clica em "Assistir".
+- **Ligação estilo Discord**: avatares grandes que acendem quando a pessoa fala e a transmissão de tela aparecendo dentro da própria ligação. O motor é o Piik, mas a tela dele fica escondida.
+- **Cara nova**: tema Brasa, trilho de Covis com ícones, animações e fontes próprias.
 - Perfil e temas totalmente personalizáveis.
 
 ## Observações
 
-- A janela de transmissão usa o "Microsoft Edge WebView2 Runtime", que já vem no Windows 10 e 11. Se o seu Windows não tiver, o Covil avisa e abre no navegador.
+- A transmissão usa o "Microsoft Edge WebView2 Runtime", que já vem no Windows 10 e 11. Se o seu Windows não tiver, o Covil avisa e abre no navegador.
 - Quem hospeda o Covil e quer usar o DJ instala os componentes de música uma vez, em Configurações → Música.
 - Primeira versão: se algo não funcionar, abra uma *Issue* aqui no GitHub.
+- **Todo mundo precisa atualizar junto**: esta versão não conecta com a anterior (o Covil avisa).

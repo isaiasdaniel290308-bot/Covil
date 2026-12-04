@@ -35,13 +35,22 @@ impl Theme {
             panel,
             sidebar,
             text,
-            corner_radius: 8,
+            corner_radius: 10,
             ui_scale: 1.0,
             compact_messages: false,
             show_avatars: true,
             time_24h: true,
         };
         vec![
+            base(
+                "Brasa",
+                true,
+                [255, 112, 67],
+                [23, 19, 21],
+                [33, 27, 30],
+                [16, 13, 15],
+                [246, 238, 232],
+            ),
             base(
                 "Meia-noite",
                 true,
@@ -126,7 +135,7 @@ impl Theme {
         } else {
             egui::Visuals::light()
         };
-        let r = egui::CornerRadius::same(self.corner_radius);
+        let r = egui::CornerRadius::same(self.corner_radius.max(6));
         v.panel_fill = self.background();
         v.window_fill = self.panel();
         v.extreme_bg_color = shade(self.background, if self.dark { -8 } else { -12 });
@@ -163,9 +172,101 @@ impl Theme {
         ctx.set_zoom_factor(self.ui_scale.clamp(0.6, 2.0));
         ctx.style_mut(|s| {
             s.spacing.item_spacing = egui::vec2(8.0, if self.compact_messages { 3.0 } else { 6.0 });
-            s.spacing.button_padding = egui::vec2(10.0, 5.0);
+            s.spacing.button_padding = egui::vec2(12.0, 6.0);
+            s.spacing.interact_size.y = 26.0;
+            s.visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+            s.visuals.window_shadow = egui::Shadow {
+                offset: [0, 10],
+                blur: 32,
+                spread: 0,
+                color: Color32::from_black_alpha(140),
+            };
+            s.visuals.popup_shadow = egui::Shadow {
+                offset: [0, 6],
+                blur: 18,
+                spread: 0,
+                color: Color32::from_black_alpha(120),
+            };
+            s.animation_time = 0.14;
         });
     }
+}
+
+pub const TITLE: &str = "titulo";
+pub const BOLD: &str = "forte";
+
+/// Fontes do Covil: Fira Sans no texto, Poppins nos títulos.
+pub fn install_fonts(ctx: &egui::Context) {
+    use egui::{FontData, FontDefinitions, FontFamily};
+    let mut f = FontDefinitions::default();
+    f.font_data.insert(
+        "fira".into(),
+        std::sync::Arc::new(FontData::from_static(include_bytes!(
+            "assets/fonts/FiraSans-Regular.ttf"
+        ))),
+    );
+    f.font_data.insert(
+        "fira-semi".into(),
+        std::sync::Arc::new(FontData::from_static(include_bytes!(
+            "assets/fonts/FiraSans-SemiBold.ttf"
+        ))),
+    );
+    f.font_data.insert(
+        "poppins".into(),
+        std::sync::Arc::new(FontData::from_static(include_bytes!(
+            "assets/fonts/Poppins-Bold.ttf"
+        ))),
+    );
+    let fallbacks: Vec<String> = f
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let with = |first: &str| {
+        let mut v = vec![first.to_string()];
+        v.extend(fallbacks.iter().cloned());
+        v
+    };
+    f.families.insert(FontFamily::Proportional, with("fira"));
+    f.families
+        .insert(FontFamily::Name(BOLD.into()), with("fira-semi"));
+    f.families
+        .insert(FontFamily::Name(TITLE.into()), with("poppins"));
+    ctx.set_fonts(f);
+    ctx.style_mut(|s| {
+        use egui::{FontId, TextStyle};
+        s.text_styles = [
+            (TextStyle::Small, FontId::proportional(11.5)),
+            (TextStyle::Body, FontId::proportional(14.5)),
+            (TextStyle::Button, FontId::proportional(14.0)),
+            (TextStyle::Monospace, FontId::monospace(13.0)),
+            (
+                TextStyle::Heading,
+                FontId::new(21.0, FontFamily::Name(TITLE.into())),
+            ),
+        ]
+        .into();
+    });
+}
+
+pub fn title_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name(TITLE.into()))
+}
+
+pub fn bold_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name(BOLD.into()))
+}
+
+/// Mistura duas cores (t=0 → a, t=1 → b).
+pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(
+        f(a.r(), b.r()),
+        f(a.g(), b.g()),
+        f(a.b(), b.b()),
+        f(a.a(), b.a()),
+    )
 }
 
 fn mix(a: u8, b: u8) -> u8 {

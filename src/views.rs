@@ -20,25 +20,6 @@ const EMOJI_PICK: [&str; 40] = [
     "🎮", "🕹", "🏆", "🎉", "🍕", "☕", "🚀", "⚡",
 ];
 
-fn dot_label(dot: Color32, text: &str, color: Color32) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    let f = egui::TextFormat {
-        font_id: FontId::proportional(14.0),
-        color: dot,
-        ..Default::default()
-    };
-    job.append(
-        "•  ",
-        0.0,
-        egui::TextFormat {
-            font_id: FontId::proportional(20.0),
-            ..f.clone()
-        },
-    );
-    job.append(text, 0.0, egui::TextFormat { color, ..f });
-    job
-}
-
 /// Perfil visual do DJ Covil (dourado).
 pub fn dj_profile() -> Profile {
     Profile {
@@ -366,38 +347,63 @@ fn message_ui(
                 }
                 match &msg.kind {
                     MessageKind::Stream { url } => {
+                        let live = conn
+                            .members
+                            .values()
+                            .any(|m| m.live.as_ref().is_some_and(|l| &l.url == url));
                         egui::Frame::NONE
                             .fill(theme.panel())
-                            .stroke(Stroke::new(1.5_f32, theme.accent()))
-                            .corner_radius(CornerRadius::same(theme.corner_radius))
-                            .inner_margin(Margin::same(10))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if live {
+                                    crate::views_call::LIVE.gamma_multiply(0.8)
+                                } else {
+                                    Color32::from_white_alpha(18)
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(12))
                             .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "📺 {} começou uma transmissão",
-                                        profile.display_name
-                                    ))
-                                    .strong(),
-                                );
-                                if !msg.text.is_empty() {
-                                    ui.label(&msg.text);
-                                }
                                 ui.horizontal(|ui| {
-                                    if ui.button(RichText::new("▶ Assistir").strong()).clicked() {
-                                        actions.push(Action::Watch(url.clone()));
+                                    if live {
+                                        crate::views_call::live_badge(ui, false);
+                                    } else {
+                                        ui.label(
+                                            RichText::new("ENCERRADA").small().color(theme.muted()),
+                                        );
                                     }
-                                    if ui.small_button("🌐 No navegador").clicked() {
-                                        actions.push(Action::Url(url.clone()));
-                                    }
-                                    if ui.small_button("📋 Copiar link").clicked() {
-                                        actions.push(Action::Copy(url.clone()));
-                                    }
+                                    ui.label(
+                                        RichText::new(format!("Tela de {}", profile.display_name))
+                                            .font(crate::theme::bold_font(14.0)),
+                                    );
                                 });
-                                ui.label(
-                                    RichText::new("Abre numa janela do Covil (Piik, P2P).")
-                                        .small()
-                                        .color(theme.muted()),
-                                );
+                                if !msg.text.is_empty() {
+                                    ui.label(RichText::new(&msg.text).color(theme.muted()));
+                                }
+                                if live {
+                                    ui.add_space(2.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("▶  Assistir na ligação")
+                                                        .font(crate::theme::bold_font(13.5))
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(theme.accent()),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(Action::Watch(url.clone()));
+                                        }
+                                        if ui.small_button("🌐 No navegador").clicked() {
+                                            actions.push(Action::Url(url.clone()));
+                                        }
+                                        if ui.small_button("📋 Copiar link").clicked() {
+                                            actions.push(Action::Copy(url.clone()));
+                                        }
+                                    });
+                                }
                             });
                     }
                     MessageKind::System => {
@@ -534,30 +540,93 @@ impl App {
     // =============================== LOGIN ===============================
 
     pub fn ui_login(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                ui.add_space(ui.available_height() * 0.12);
-                ui.label(RichText::new("Covil").size(46.0).strong());
-                ui.label(
-                    RichText::new("Chat, voz e transmissão de tela para jogar com a galera.")
-                        .color(Color32::GRAY),
-                );
-                ui.label(
-                    RichText::new("Conta 100% local • P2P • sem servidor central • tudo grátis")
-                        .small()
-                        .color(Color32::GRAY),
-                );
-                ui.add_space(24.0);
-                ui.allocate_ui(Vec2::new(380.0, 400.0), |ui| {
-                    egui::Frame::group(ui.style())
-                        .inner_margin(Margin::same(18))
+        let theme = crate::theme::Theme::default();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(theme.background()))
+            .show(ctx, |ui| {
+                let full = ui.max_rect();
+                // brilho de brasa no fundo
+                let t = ui.input(|i| i.time) as f32;
+                let p = ui.painter();
+                for (i, (dx, dy, r, a)) in [
+                    (-0.28f32, -0.2f32, 380.0f32, 0.05f32),
+                    (0.32, 0.35, 320.0, 0.04),
+                    (0.0, 0.5, 520.0, 0.03),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let wob = (t * 0.4 + i as f32 * 2.1).sin() * 18.0;
+                    let c = full.center()
+                        + Vec2::new(dx * full.width() + wob, dy * full.height() - wob * 0.5);
+                    for k in 0..24 {
+                        p.circle_filled(
+                            c,
+                            r * (1.0 - k as f32 * 0.036),
+                            theme.accent().gamma_multiply(a * 0.16),
+                        );
+                    }
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                    ui.add_space((ui.available_height() * 0.10).max(10.0));
+                    let appear = crate::views_call::anim(ctx, "login-in", 1.0, 0.6);
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(120.0, 100.0), Sense::hover());
+                    crate::views_call::logo(
+                        ui.painter(),
+                        r.center() + Vec2::new(0.0, (1.0 - appear) * 20.0),
+                        84.0,
+                        theme.accent(),
+                        0.7 + 0.3 * (t * 1.5).sin().abs(),
+                    );
+                    ui.label(
+                        RichText::new("Covil")
+                            .font(crate::theme::title_font(46.0))
+                            .color(Color32::WHITE),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "A toca da sua galera: chat, voz e tela compartilhada pra jogar junto.",
+                        )
+                        .color(theme.muted()),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let items = [
+                            "🔒 Conta só no seu PC",
+                            "🌐 Sem servidor central",
+                            "🎁 Tudo grátis",
+                        ];
+                        let w: f32 = 3.0 * 150.0;
+                        ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                        for it in items {
+                            egui::Frame::NONE
+                                .fill(Color32::from_white_alpha(8))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::symmetric(10, 4))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(it).small().color(theme.text()));
+                                });
+                        }
+                    });
+                    ui.add_space(22.0);
+                    egui::Frame::NONE
+                        .fill(theme.panel())
+                        .corner_radius(CornerRadius::same(18))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(14)))
+                        .shadow(egui::Shadow {
+                            offset: [0, 14],
+                            blur: 40,
+                            spread: 0,
+                            color: Color32::from_black_alpha(150),
+                        })
+                        .inner_margin(Margin::same(24))
                         .show(ui, |ui| {
                             ui.set_width(360.0);
-                            self.login_form(ui);
+                            ui.with_layout(Layout::top_down(Align::Min), |ui| self.login_form(ui));
                         });
                 });
             });
-        });
     }
 
     fn login_form(&mut self, ui: &mut egui::Ui) {
@@ -565,7 +634,7 @@ impl App {
         let mut done: Option<(Vault, Option<String>, PathBuf)> = None;
         match &mut self.login {
             LoginStep::Pick => {
-                ui.label(RichText::new("Escolha sua conta").strong().size(18.0));
+                ui.label(RichText::new("Quem vai entrar?").font(crate::theme::title_font(18.0)));
                 ui.add_space(6.0);
                 for (name, path, enc) in account::list_accounts() {
                     let label = if enc {
@@ -574,7 +643,12 @@ impl App {
                         format!("👤 {name}")
                     };
                     if ui
-                        .add_sized([340.0, 34.0], egui::Button::new(label))
+                        .add_sized(
+                            [360.0, 40.0],
+                            egui::Button::new(
+                                RichText::new(label).font(crate::theme::bold_font(15.0)),
+                            ),
+                        )
                         .clicked()
                     {
                         if enc {
@@ -612,22 +686,36 @@ impl App {
                 error,
             } => {
                 ui.label(
-                    RichText::new(format!("Desbloquear {name}"))
-                        .strong()
-                        .size(18.0),
+                    RichText::new(format!("Oi de novo, {name}!"))
+                        .font(crate::theme::title_font(18.0)),
+                );
+                ui.label(
+                    RichText::new("Digite sua senha para abrir a conta.")
+                        .small()
+                        .color(Color32::GRAY),
                 );
                 let enter = ui.input(|i| i.key_pressed(Key::Enter));
                 let r = ui.add(
                     egui::TextEdit::singleline(password)
                         .password(true)
                         .hint_text("Senha")
-                        .desired_width(340.0),
+                        .desired_width(360.0),
                 );
                 if ui.memory(|m| m.focused().is_none()) {
                     r.request_focus();
                 }
-                let go =
-                    ui.button("Entrar").clicked() || (enter && (r.has_focus() || r.lost_focus()));
+                let go = ui
+                    .add_sized(
+                        [360.0, 36.0],
+                        egui::Button::new(
+                            RichText::new("Entrar")
+                                .font(crate::theme::bold_font(15.0))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(ui.visuals().hyperlink_color),
+                    )
+                    .clicked()
+                    || (enter && (r.has_focus() || r.lost_focus()));
                 if go {
                     match account::load(path, Some(password)) {
                         Ok(v) => done = Some((v, Some(password.clone()), path.clone())),
@@ -647,7 +735,7 @@ impl App {
                 confirm,
                 error,
             } => {
-                ui.label(RichText::new("Criar conta local").strong().size(18.0));
+                ui.label(RichText::new("Criar conta local").font(crate::theme::title_font(18.0)));
                 ui.label(
                     RichText::new("Fica só neste PC. Sem e-mail, sem telefone, sem servidor.")
                         .small()
@@ -657,26 +745,37 @@ impl App {
                 ui.add(
                     egui::TextEdit::singleline(name)
                         .hint_text("Nome de usuário")
-                        .desired_width(340.0),
+                        .desired_width(360.0),
                 );
                 ui.add(
                     egui::TextEdit::singleline(password)
                         .password(true)
                         .hint_text("Senha (recomendado)")
-                        .desired_width(340.0),
+                        .desired_width(360.0),
                 );
                 ui.add(
                     egui::TextEdit::singleline(confirm)
                         .password(true)
                         .hint_text("Confirme a senha")
-                        .desired_width(340.0),
+                        .desired_width(360.0),
                 );
                 ui.label(
                     RichText::new("Com senha, o arquivo da conta é cifrado (Argon2id + XChaCha20-Poly1305). Sem a senha ninguém lê nada — nem nós. Se esquecer, não tem recuperação.")
                         .small()
                         .color(Color32::GRAY),
                 );
-                if ui.button("Criar conta").clicked() {
+                if ui
+                    .add_sized(
+                        [360.0, 36.0],
+                        egui::Button::new(
+                            RichText::new("Criar conta")
+                                .font(crate::theme::bold_font(15.0))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(ui.visuals().hyperlink_color),
+                    )
+                    .clicked()
+                {
                     let n = name.trim().to_string();
                     let path = account::account_path(&n);
                     if n.len() < 2 {
@@ -746,23 +845,28 @@ impl App {
             }
         }
 
-        egui::SidePanel::left("rail")
-            .exact_width(250.0)
+        let rail_fill = crate::theme::shade(theme.sidebar, -6);
+        egui::SidePanel::left("servers")
+            .exact_width(72.0)
             .resizable(false)
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme.sidebar())
-                    .inner_margin(Margin::same(10)),
-            )
-            .show(ctx, |ui| self.ui_rail(ui, &theme));
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(rail_fill))
+            .show(ctx, |ui| self.ui_servers(ui, &theme));
+        egui::SidePanel::left("channels")
+            .exact_width(244.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(theme.sidebar()))
+            .show(ctx, |ui| self.ui_channels(ui, &theme));
 
-        if self.conn.is_some() && self.sidebar_members {
+        if self.conn.is_some() && self.sidebar_members && !self.stage_full {
             egui::SidePanel::right("members")
                 .default_width(230.0)
+                .show_separator_line(false)
                 .frame(
                     egui::Frame::NONE
                         .fill(theme.sidebar())
-                        .inner_margin(Margin::same(10)),
+                        .inner_margin(Margin::same(12)),
                 )
                 .show(ctx, |ui| self.ui_members(ui, &theme));
         }
@@ -775,13 +879,51 @@ impl App {
             )
             .show(ctx, |ui| {
                 if self.conn.is_some() {
-                    self.ui_chat(ui, &theme);
+                    self.ui_chat_header(ui, &theme);
+                    if self.call_visible() {
+                        let avail = ui.available_height();
+                        let h = if self.stage_full {
+                            avail
+                        } else {
+                            (avail * self.stage_frac).clamp(220.0, (avail - 160.0).max(220.0))
+                        };
+                        self.ui_call(ui, &theme, h);
+                        if !self.stage_full {
+                            // divisória arrastável entre a ligação e o chat
+                            let (r, resp) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 8.0),
+                                Sense::drag(),
+                            );
+                            let hov = resp.hovered() || resp.dragged();
+                            ui.painter().rect_filled(
+                                egui::Rect::from_center_size(r.center(), Vec2::new(46.0, 4.0)),
+                                CornerRadius::same(2),
+                                if hov {
+                                    theme.accent()
+                                } else {
+                                    Color32::from_white_alpha(28)
+                                },
+                            );
+                            if hov {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                            }
+                            if resp.dragged() {
+                                self.stage_frac = (self.stage_frac
+                                    + resp.drag_delta().y / avail.max(1.0))
+                                .clamp(0.3, 0.85);
+                            }
+                        }
+                    }
+                    if !self.stage_full || !self.call_visible() {
+                        self.ui_chat(ui, &theme);
+                    }
                 } else {
                     self.ui_home(ui, &theme);
                 }
             });
 
         self.ui_modals(ctx, &theme);
+        self.place_stages(ctx);
 
         // avisos
         if !self.toasts.is_empty() {
@@ -789,337 +931,158 @@ impl App {
                 .anchor(Align2::RIGHT_BOTTOM, [-16.0, -80.0])
                 .show(ctx, |ui| {
                     for t in &self.toasts {
-                        egui::Frame::popup(ui.style()).show(ui, |ui| {
-                            ui.set_max_width(320.0);
-                            ui.label(&t.text);
+                        let age = t.at.elapsed().as_secs_f32();
+                        let a = (age / 0.25).min(1.0);
+                        let a = 1.0 - (1.0 - a).powi(3);
+                        if a < 1.0 {
+                            ctx.request_repaint();
+                        }
+                        ui.add_space((1.0 - a) * 16.0);
+                        ui.scope(|ui| {
+                            ui.set_opacity(a);
+                            egui::Frame::NONE
+                                .fill(theme.panel())
+                                .corner_radius(CornerRadius::same(12))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(16)))
+                                .shadow(egui::Shadow {
+                                    offset: [0, 8],
+                                    blur: 24,
+                                    spread: 0,
+                                    color: Color32::from_black_alpha(130),
+                                })
+                                .inner_margin(Margin {
+                                    left: 14,
+                                    right: 14,
+                                    top: 10,
+                                    bottom: 10,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_max_width(320.0);
+                                    let r = ui.label(&t.text);
+                                    let bar = egui::Rect::from_min_size(
+                                        egui::pos2(r.rect.left() - 10.0, r.rect.top()),
+                                        Vec2::new(3.0, r.rect.height()),
+                                    );
+                                    ui.painter().rect_filled(
+                                        bar,
+                                        CornerRadius::same(2),
+                                        theme.accent(),
+                                    );
+                                });
                         });
+                        ui.add_space(6.0);
                     }
                 });
         }
     }
 
     fn ui_home(&mut self, ui: &mut egui::Ui, theme: &Theme) {
+        let name = self.vault.as_ref().unwrap().profile.display_name.clone();
+        let mut create = false;
+        let mut join = false;
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
-            ui.add_space(ui.available_height() * 0.2);
-            ui.label(RichText::new("Bem-vindo ao Covil").size(30.0).strong());
+            ui.add_space((ui.available_height() * 0.16).max(10.0));
+            let (r, _) = ui.allocate_exact_size(Vec2::new(100.0, 90.0), Sense::hover());
+            crate::views_call::logo(ui.painter(), r.center(), 72.0, theme.accent(), 0.8);
+            ui.label(RichText::new(format!("E aí, {name}!")).font(crate::theme::title_font(30.0)));
             ui.label(
-                RichText::new("Crie o seu Covil e mande o convite, ou cole o convite de um amigo.")
+                RichText::new("Monte a toca da galera ou entre na de um amigo.")
                     .color(theme.muted()),
             );
-            ui.add_space(16.0);
+            ui.add_space(22.0);
             ui.horizontal(|ui| {
-                ui.add_space((ui.available_width() - 360.0).max(0.0) / 2.0);
-                if ui
-                    .add_sized([170.0, 40.0], egui::Button::new("➕ Criar Covil"))
-                    .clicked()
-                {
-                    self.modal = Modal::CreateRoom {
-                        name: "Covil da galera".into(),
-                        history: true,
-                    };
-                }
-                if ui
-                    .add_sized([170.0, 40.0], egui::Button::new("🔗 Entrar com convite"))
-                    .clicked()
-                {
-                    self.modal = Modal::Join {
-                        name: String::new(),
-                        code: String::new(),
-                        error: String::new(),
-                    };
-                }
-            });
-        });
-    }
-
-    fn ui_rail(&mut self, ui: &mut egui::Ui, theme: &Theme) {
-        ui.label(
-            RichText::new("COVIL")
-                .strong()
-                .color(theme.accent())
-                .size(20.0),
-        );
-        ui.add_space(6.0);
-        let current = self.conn.as_ref().map(|c| c.source.clone());
-        let mut connect: Option<Source> = None;
-        let mut invite_modal: Option<String> = None;
-        let mut stop: Option<String> = None;
-        let mut start: Option<String> = None;
-        let mut del_room: Option<String> = None;
-        let mut del_inv: Option<usize> = None;
-
-        // ----- painel de voz + usuário (rodapé) -----
-        egui::TopBottomPanel::bottom("rail_footer")
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme.sidebar())
-                    .inner_margin(Margin {
-                        left: 0,
-                        right: 0,
-                        top: 6,
-                        bottom: 2,
-                    }),
-            )
-            .show_separator_line(true)
-            .show_inside(ui, |ui| {
-                self.ui_voice_panel(ui, theme);
-                ui.add_space(4.0);
-                self.ui_user_panel(ui, theme);
-            });
-
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let v = self.vault.as_ref().unwrap();
-                if !v.rooms.is_empty() {
-                    ui.label(
-                        RichText::new("MEUS COVIS")
-                            .small()
-                            .strong()
-                            .color(theme.muted()),
-                    );
-                }
-                for r in &v.rooms {
-                    let key = room_key(r);
-                    let running = self.hosts.get(&key);
-                    let dot = if running.is_some() {
-                        Color32::from_rgb(35, 165, 90)
-                    } else if self.starting_hosts.contains(&key) {
-                        Color32::from_rgb(240, 178, 50)
-                    } else {
-                        Color32::from_rgb(128, 132, 142)
-                    };
-                    let count = running.map(|h| h.handle.member_count()).unwrap_or(0);
-                    let sel = current == Some(Source::Hosted(key.clone()));
-                    let label = if running.is_some() {
-                        format!("👑 {}  ({count})", r.name)
-                    } else {
-                        format!("👑 {}  (offline)", r.name)
-                    };
-                    let resp = ui.add_sized(
-                        [ui.available_width(), 30.0],
-                        egui::Button::new(dot_label(dot, &label, theme.text())).selected(sel),
-                    );
-                    if resp.clicked() {
-                        connect = Some(Source::Hosted(key.clone()));
-                    }
-                    resp.context_menu(|ui| {
-                        if ui.button("📨 Convidar amigos").clicked() {
-                            invite_modal = Some(key.clone());
-                            ui.close_menu();
-                        }
-                        if running.is_some() {
-                            if ui.button("⏹ Fechar Covil (fica offline)").clicked() {
-                                stop = Some(key.clone());
-                                ui.close_menu();
-                            }
-                        } else if ui.button("▶ Abrir Covil").clicked() {
-                            start = Some(key.clone());
-                            ui.close_menu();
-                        }
-                        if ui
-                            .button(
-                                RichText::new("🗑 Excluir Covil")
-                                    .color(Color32::from_rgb(242, 63, 67)),
-                            )
-                            .clicked()
-                        {
-                            del_room = Some(key.clone());
-                            ui.close_menu();
-                        }
-                    });
-                }
-                if !v.invites.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("COVIS DOS AMIGOS")
-                            .small()
-                            .strong()
-                            .color(theme.muted()),
-                    );
-                }
-                for (i, s) in v.invites.iter().enumerate() {
-                    let sel = current == Some(Source::Invite(i));
-                    let resp = ui.add_sized(
-                        [ui.available_width(), 30.0],
-                        egui::Button::new(format!("🏠 {}", s.name)).selected(sel),
-                    );
-                    if resp.clicked() {
-                        connect = Some(Source::Invite(i));
-                    }
-                    resp.context_menu(|ui| {
-                        if ui.button("📋 Copiar convite").clicked() {
-                            ui.ctx().copy_text(s.invite.clone());
-                            ui.close_menu();
-                        }
-                        if ui
-                            .button(
-                                RichText::new("Sair deste Covil")
-                                    .color(Color32::from_rgb(242, 63, 67)),
-                            )
-                            .clicked()
-                        {
-                            del_inv = Some(i);
-                            ui.close_menu();
-                        }
-                    });
-                }
-                ui.add_space(8.0);
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 28.0],
-                        egui::Button::new("➕ Criar Covil"),
-                    )
-                    .clicked()
-                {
-                    self.modal = Modal::CreateRoom {
-                        name: "Covil da galera".into(),
-                        history: true,
-                    };
-                }
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 28.0],
-                        egui::Button::new("🔗 Entrar com convite"),
-                    )
-                    .clicked()
-                {
-                    self.modal = Modal::Join {
-                        name: String::new(),
-                        code: String::new(),
-                        error: String::new(),
-                    };
-                }
-            });
-
-        if let Some(s) = connect {
-            if current.as_ref() != Some(&s)
-                || self
-                    .conn
-                    .as_ref()
-                    .is_some_and(|c| matches!(c.state, ConnState::Failed(_)))
-            {
-                self.connect_source(s);
-            }
-        }
-        if let Some(k) = invite_modal {
-            self.modal = Modal::Invite { key: k };
-        }
-        if let Some(k) = stop {
-            self.stop_host(&k);
-        }
-        if let Some(k) = start {
-            self.start_host(&k);
-        }
-        if let Some(k) = del_room {
-            self.modal = Modal::ConfirmDeleteRoom { key: k };
-        }
-        if let Some(i) = del_inv {
-            self.remove_invite(i);
-        }
-    }
-
-    fn ui_voice_panel(&mut self, ui: &mut egui::Ui, theme: &Theme) {
-        let Some(c) = self.conn.as_ref() else { return };
-        if c.state != ConnState::Connected {
-            return;
-        }
-        let in_voice = c.in_voice;
-        let streaming = self.piik.is_running();
-        let mut join = false;
-        let mut leave = false;
-        let mut play: Option<Vec<f32>> = None;
-        ui.vertical(|ui| {
-            if in_voice {
-                let err = self
-                    .voice
-                    .as_ref()
-                    .and_then(|v| v.status.lock().error.clone());
-                match err {
-                    Some(e) => ui.colored_label(Color32::from_rgb(242, 63, 67), format!("⚠ {e}")),
-                    None => ui.label(
-                        RichText::new("🔊 Voz conectada")
-                            .color(Color32::from_rgb(35, 165, 90))
-                            .strong(),
+                let w = 2.0 * 230.0 + 16.0;
+                ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                ui.spacing_mut().item_spacing.x = 16.0;
+                for (i, (icon, title, sub)) in [
+                    (
+                        "👑",
+                        "Criar meu Covil",
+                        "Seu PC vira o anfitrião. Chame quem quiser.",
                     ),
-                };
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("📞 Sair")
-                        .on_hover_text("Sair da sala de voz")
-                        .clicked()
-                    {
-                        leave = true;
-                    }
-                    if ui
-                        .button(if streaming {
-                            "📺 Transmitindo"
-                        } else {
-                            "📺 Tela"
-                        })
-                        .clicked()
-                    {
-                        self.settings_tab = SettingsTab::Stream;
-                        self.modal = Modal::Settings;
-                    }
-                    if ui.button("🎵 DJ").on_hover_text("Bot de música").clicked() {
-                        self.modal = Modal::Music;
-                    }
-                });
-                if let Some(t) = self.conn.as_ref().and_then(|c| c.music.current.clone()) {
-                    let paused = self.conn.as_ref().is_some_and(|c| c.music.paused);
-                    let icon = if paused { "⏸" } else { "🎶" };
-                    let r = ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{icon} {}", t.title))
-                                .small()
-                                .color(theme.accent()),
-                        )
-                        .truncate()
-                        .sense(Sense::click()),
+                    (
+                        "🔗",
+                        "Entrar com convite",
+                        "Cole o código covil2-… que mandaram pra você.",
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(230.0, 150.0), Sense::click());
+                    let h = crate::views_call::anim(
+                        ui.ctx(),
+                        ("home-card", i),
+                        resp.hovered() as u8 as f32,
+                        0.15,
                     );
-                    if r.on_hover_text("Abrir o DJ").clicked() {
-                        self.modal = Modal::Music;
+                    let lift = h * 4.0;
+                    let rect = rect.translate(Vec2::new(0.0, -lift));
+                    let p = ui.painter();
+                    let base = if i == 0 {
+                        theme.accent()
+                    } else {
+                        theme.panel()
+                    };
+                    p.rect_filled(
+                        rect.translate(Vec2::new(0.0, 6.0 + lift)),
+                        CornerRadius::same(18),
+                        Color32::from_black_alpha(60),
+                    );
+                    p.rect_filled(
+                        rect,
+                        CornerRadius::same(18),
+                        crate::theme::lerp(base, Color32::WHITE, h * 0.08),
+                    );
+                    let fg = if i == 0 { Color32::WHITE } else { theme.text() };
+                    p.text(
+                        rect.left_top() + Vec2::new(20.0, 20.0),
+                        Align2::LEFT_TOP,
+                        icon,
+                        FontId::proportional(30.0),
+                        fg,
+                    );
+                    p.text(
+                        rect.left_top() + Vec2::new(20.0, 70.0),
+                        Align2::LEFT_TOP,
+                        title,
+                        crate::theme::title_font(17.0),
+                        fg,
+                    );
+                    let g = p.layout(
+                        sub.to_string(),
+                        FontId::proportional(12.5),
+                        fg.gamma_multiply(0.8),
+                        190.0,
+                    );
+                    p.galley(rect.left_top() + Vec2::new(20.0, 100.0), g, fg);
+                    if resp.clicked() {
+                        if i == 0 {
+                            create = true;
+                        } else {
+                            join = true;
+                        }
                     }
                 }
-                let clips = &self.vault.as_ref().unwrap().soundboard;
-                if !clips.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        for clip in clips.iter().take(12) {
-                            let label = if clip.emoji.is_empty() {
-                                clip.name.clone()
-                            } else {
-                                clip.emoji.clone()
-                            };
-                            if ui.small_button(label).on_hover_text(&clip.name).clicked() {
-                                play = Some(clip.samples.clone());
-                            }
-                        }
-                    });
-                }
-            } else if ui
-                .add_sized(
-                    [ui.available_width(), 30.0],
-                    egui::Button::new("🔊 Entrar na sala de voz"),
-                )
-                .clicked()
-            {
-                join = true;
-            }
+            });
         });
-        let _ = theme;
+        if create {
+            self.modal = Modal::CreateRoom {
+                name: "Covil da galera".into(),
+                history: true,
+            };
+        }
         if join {
-            self.join_voice();
-        }
-        if leave {
-            self.leave_voice();
-        }
-        if let (Some(p), Some(v)) = (play, &self.voice) {
-            v.send(crate::voice::AudioCmd::PlayClip(p));
+            self.modal = Modal::Join {
+                name: String::new(),
+                code: String::new(),
+                error: String::new(),
+            };
         }
     }
 
-    fn ui_user_panel(&mut self, ui: &mut egui::Ui, theme: &Theme) {
+    pub fn ui_user_panel(&mut self, ui: &mut egui::Ui, theme: &Theme) {
         let profile = self.vault.as_ref().unwrap().profile.clone();
         let (muted, deaf) = self
             .conn
@@ -1138,7 +1101,7 @@ impl App {
                 self.settings_tab = SettingsTab::Profile;
                 self.modal = Modal::Settings;
             }
-            let w = (ui.available_width() - 3.0 * 30.0 - 3.0 * ui.spacing().item_spacing.x - 4.0)
+            let w = (ui.available_width() - 3.0 * 38.0 - 3.0 * ui.spacing().item_spacing.x - 4.0)
                 .max(40.0);
             ui.vertical(|ui| {
                 ui.set_width(w);
@@ -1158,21 +1121,42 @@ impl App {
                 };
                 ui.add(egui::Label::new(RichText::new(st).small().color(theme.muted())).truncate());
             });
-            if ui
-                .selectable_label(muted, if muted { "🔇" } else { "🎤" })
-                .on_hover_text("Mutar microfone")
-                .clicked()
+            use crate::views_call::{round_btn, Btn};
+            if round_btn(
+                ui,
+                theme,
+                30.0,
+                if muted { "🔇" } else { "🎤" },
+                if muted {
+                    "Ligar microfone"
+                } else {
+                    "Mutar microfone"
+                },
+                Btn {
+                    danger: muted,
+                    ..Default::default()
+                },
+            )
+            .clicked()
             {
                 toggle_mute = true;
             }
-            if ui
-                .selectable_label(deaf, "🎧")
-                .on_hover_text("Ensurdecer")
-                .clicked()
+            if round_btn(
+                ui,
+                theme,
+                30.0,
+                "🎧",
+                if deaf { "Voltar a ouvir" } else { "Ensurdecer" },
+                Btn {
+                    danger: deaf,
+                    ..Default::default()
+                },
+            )
+            .clicked()
             {
                 toggle_deaf = true;
             }
-            if ui.button("⚙").on_hover_text("Configurações").clicked() {
+            if round_btn(ui, theme, 30.0, "⚙", "Configurações", Btn::default()).clicked() {
                 self.modal = Modal::Settings;
             }
         });
@@ -1184,7 +1168,7 @@ impl App {
         }
     }
 
-    fn ui_members(&mut self, ui: &mut egui::Ui, theme: &Theme) {
+    pub fn ui_members(&mut self, ui: &mut egui::Ui, theme: &Theme) {
         let Some(c) = self.conn.as_ref() else { return };
         let status = self.voice.as_ref().map(|v| v.status.clone());
         let mut open: Option<u32> = None;
@@ -1297,19 +1281,31 @@ impl App {
         }
     }
 
-    fn ui_chat(&mut self, ui: &mut egui::Ui, theme: &Theme) {
-        let my_key = self.vault.as_ref().unwrap().public_key();
-        let mut actions: Vec<Action> = Vec::new();
-        let mut retry = false;
-
-        // ----- cabeçalho -----
-        egui::Frame::NONE.fill(theme.panel()).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+    pub fn ui_chat_header(&mut self, ui: &mut egui::Ui, theme: &Theme) {
+        let mut share = false;
+        let mut watch: Option<String> = None;
+        egui::Frame::NONE.fill(theme.background()).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let call_visible = self.call_visible();
             let c = self.conn.as_ref().unwrap();
+            let fingerprint = c.fingerprint.clone();
+            let hosted = match &c.source { Source::Hosted(k) => Some(k.clone()), _ => None };
+            let other_live = c.members.values().find(|m| m.live.is_some() && m.id != c.my_id).map(|m| (m.profile.display_name.clone(), m.live.clone().unwrap().url));
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("# {}", c.room_name)).strong().size(17.0));
-                ui.label(RichText::new(format!("🔒 {}", c.fingerprint)).small().color(theme.muted()))
+                ui.label(RichText::new("#").font(crate::theme::title_font(20.0)).color(theme.muted()));
+                ui.label(RichText::new("bate-papo").font(crate::theme::title_font(16.0)));
+                ui.label(RichText::new(format!("🔒 {fingerprint}")).small().color(theme.muted()))
                     .on_hover_text("Conexão cifrada (QUIC + TLS 1.3) com o certificado do anfitrião fixado pelo convite. Confira esse código com o anfitrião se quiser ter certeza absoluta.");
+                // aviso de transmissão ao vivo quando a ligação não está aberta
+                if !call_visible {
+                    if let Some((name, url)) = &other_live {
+                        ui.add_space(8.0);
+                        crate::views_call::live_badge(ui, false);
+                        if ui.link(format!("{name} está transmitindo — assistir")).clicked() {
+                            watch = Some(url.clone());
+                        }
+                    }
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.selectable_label(self.sidebar_members, "👥").on_hover_text("Membros").clicked() {
                         self.sidebar_members = !self.sidebar_members;
@@ -1317,24 +1313,38 @@ impl App {
                     if ui.button("❓").on_hover_text("Guia do Covil").clicked() {
                         self.modal = Modal::Guide { page: 0 };
                     }
-                    if ui.button("🎵 Música").clicked() {
-                        self.modal = Modal::Music;
-                    }
-                    if ui.button("😀 Emojis").clicked() {
+                    if ui.button("😀").on_hover_text("Emojis do Covil").clicked() {
                         self.modal = Modal::Emojis { name: String::new(), error: String::new() };
                     }
-                    if ui.button("📺 Transmitir tela").clicked() {
-                        self.settings_tab = SettingsTab::Stream;
-                        self.modal = Modal::Settings;
+                    if ui.button("🎵 DJ").clicked() {
+                        self.modal = Modal::Music;
                     }
-                    if let Source::Hosted(k) = &c.source {
-                        if ui.button("📨 Convidar").clicked() {
+                    if ui.button("📺 Transmitir").on_hover_text("Mostrar sua tela na ligação").clicked() {
+                        share = true;
+                    }
+                    if let Some(k) = &hosted {
+                        if ui.add(egui::Button::new(RichText::new("📨 Convidar").color(Color32::WHITE)).fill(theme.accent())).clicked() {
                             self.modal = Modal::Invite { key: k.clone() };
                         }
                     }
                 });
             });
         });
+        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter()
+            .rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(80));
+        if share {
+            self.start_share();
+        }
+        if let Some(u) = watch {
+            self.watch_stream(&u);
+        }
+    }
+
+    fn ui_chat(&mut self, ui: &mut egui::Ui, theme: &Theme) {
+        let my_key = self.vault.as_ref().unwrap().public_key();
+        let mut actions: Vec<Action> = Vec::new();
+        let mut retry = false;
 
         let state_msg = match &self.conn.as_ref().unwrap().state {
             ConnState::Connected => None,
@@ -1405,17 +1415,30 @@ impl App {
                             if !grouped {
                                 ui.add_space(if theme.compact_messages { 4.0 } else { 10.0 });
                             }
-                            message_ui(
-                                ui,
-                                &mut self.tex,
-                                theme,
-                                c,
-                                m,
-                                grouped,
-                                &my_key,
-                                &self.downloaded,
-                                &mut actions,
-                            );
+                            let born = ui.ctx().data_mut(|d| {
+                                *d.get_temp_mut_or_insert_with(
+                                    egui::Id::new(("msg-born", m.id)),
+                                    std::time::Instant::now,
+                                )
+                            });
+                            let a = (born.elapsed().as_secs_f32() / 0.3).min(1.0);
+                            if a < 1.0 {
+                                ui.ctx().request_repaint();
+                            }
+                            ui.scope(|ui| {
+                                ui.set_opacity(0.15 + 0.85 * a);
+                                message_ui(
+                                    ui,
+                                    &mut self.tex,
+                                    theme,
+                                    c,
+                                    m,
+                                    grouped,
+                                    &my_key,
+                                    &self.downloaded,
+                                    &mut actions,
+                                );
+                            });
                             prev = Some(m);
                         }
                         ui.add_space(6.0);
@@ -1853,6 +1876,12 @@ impl App {
                             self.dirty = true;
                         }
                     }
+                }
+            }
+            Modal::SharePicker => {
+                self.ui_share_picker(ctx, theme, &mut open);
+                if !open {
+                    self.cancel_share();
                 }
             }
             Modal::Settings => {
@@ -2301,9 +2330,9 @@ impl App {
     fn settings_stream(&mut self, ui: &mut egui::Ui, theme: &Theme) {
         use crate::piik::{Mode, Piik, PIIK_VERSION};
         use crate::webwin::Kind;
-        ui.label(RichText::new("Transmissão de tela").strong().size(16.0));
+        ui.label(RichText::new("Transmissão de tela").font(crate::theme::title_font(17.0)));
         ui.label(
-            RichText::new("Tudo acontece em janelas do próprio Covil, sem abrir o navegador. Quem transmite usa o Piik (open source): captura a tela ou a janela do jogo com som, P2P, sem limite de qualidade. Quem assiste só clica em \"Assistir\" no chat.")
+            RichText::new("Igual no Discord: clique em 📺 na ligação, escolha a janela do jogo e pronto, sua tela aparece para a galera dentro do Covil. Por baixo, quem faz o trabalho pesado é o Piik (open source, P2P, sem limite de qualidade), mas a tela dele fica escondida.")
                 .small()
                 .color(theme.muted()),
         );
@@ -2386,29 +2415,23 @@ impl App {
                     });
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
+            let live = self.stage_host.as_ref().is_some_and(|h| h.status.sharing);
             if !running {
                 if ui
                     .add_enabled(
                         exe.is_some(),
-                        egui::Button::new(RichText::new("▶ Começar a transmitir").strong()),
+                        egui::Button::new(
+                            RichText::new("📺  Transmitir agora")
+                                .font(crate::theme::bold_font(14.0))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(theme.accent()),
                     )
                     .clicked()
                 {
-                    let lan = self.piik_lan.clone();
-                    self.piik_auto_opened = false;
-                    match self.piik.start(
-                        exe.as_ref().unwrap(),
-                        self.piik_mode,
-                        lan,
-                        self.repaint.clone(),
-                    ) {
-                        Ok(()) => self.toast(
-                            "Preparando a transmissão… a janela abre sozinha em alguns segundos.",
-                        ),
-                        Err(e) => self.toast(format!("{e:#}")),
-                    }
+                    self.start_share();
                 }
             } else {
                 if ui
@@ -2419,57 +2442,39 @@ impl App {
                 {
                     self.stop_stream();
                 }
+                if !live && ui.button("Escolher a tela").clicked() {
+                    self.start_share();
+                }
                 let host_url = self.piik.output.lock().host_url.clone();
                 if let Some(u) = host_url {
-                    if !self.web.is_open(Kind::Host)
-                        && ui.button("🪟 Reabrir janela da transmissão").clicked()
+                    if self.stage_host.is_none()
+                        && !self.web.is_open(Kind::Host)
+                        && ui.button("🪟 Reabrir janela do Piik").clicked()
                     {
                         let _ = self.web.open(Kind::Host, &u, self.repaint.clone());
                     }
                 }
             }
         });
-
         if running {
-            let ready = self.piik.output.lock().host_url.is_some();
             ui.add_space(4.0);
-            if !ready {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Ligando o Piik…");
-                });
-            } else {
-                egui::Frame::NONE
-                    .fill(theme.sidebar())
-                    .corner_radius(CornerRadius::same(theme.corner_radius))
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Na janela \"Covil — Sua transmissão\":").strong());
-                        ui.label("1. Clique em \"Start sharing\" e escolha a janela do jogo (Apps / Windows) ou a tela inteira (Screens).");
-                        ui.label("2. Clique em \"Copy invite link\". O Covil posta a transmissão no chat sozinho.");
-                        ui.label("3. Pronto: os amigos clicam em \"Assistir\" no chat e a transmissão abre numa janela do Covil.");
-                        ui.label(RichText::new("O Piik só tem os textos em inglês ou chinês, por isso os nomes dos botões estão em inglês.").small().color(theme.muted()));
-                    });
-                match &self.piik_last_posted {
-                    Some(_) => ui.label(
-                        RichText::new("✔ Transmissão postada no chat.")
-                            .color(Color32::from_rgb(35, 165, 90)),
-                    ),
-                    None => ui.label(
-                        RichText::new(
-                            "Aguardando você copiar o link de convite na janela do Piik…",
-                        )
+            match &self.piik_last_posted {
+                Some(_) => ui.label(
+                    RichText::new("🔴 Você está ao vivo na ligação.")
+                        .color(Color32::from_rgb(35, 165, 90)),
+                ),
+                None => ui.label(
+                    RichText::new("Preparando… escolha a tela no seletor do Covil.")
                         .small()
                         .color(theme.muted()),
-                    ),
-                };
-            }
+                ),
+            };
             ui.add(
                 egui::TextEdit::singleline(&mut self.piik_post_title)
-                    .hint_text("Título que aparece no chat (ex.: Elden Ring co-op)")
+                    .hint_text("Título da transmissão (ex.: Elden Ring co-op)")
                     .desired_width(f32::INFINITY),
             );
-            ui.collapsing("Postar um link manualmente", |ui| {
+            ui.collapsing("Postar um link do Piik manualmente", |ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.piik_post_link)
                         .hint_text("Link do convite da sala do Piik")

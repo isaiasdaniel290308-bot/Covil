@@ -559,7 +559,7 @@ fn guide_voice_music(ui: &mut egui::Ui, theme: &Theme) {
 
 fn guide_more(ui: &mut egui::Ui, theme: &Theme) {
     title(ui, "Mais coisas");
-    para(ui, "• Transmitir tela: botão \"Transmitir tela\" no topo do chat (usa o Piik). Os amigos assistem no navegador.");
+    para(ui, "• Transmitir tela: na ligação, clique no 📺, escolha a janela do jogo e pronto. A galera vê sua tela no palco da ligação, dentro do Covil, como no Discord (o motor é o Piik, mas a tela dele fica escondida).");
     para(
         ui,
         "• Arquivos sem limite: arraste para a janela ou use o clipe.",

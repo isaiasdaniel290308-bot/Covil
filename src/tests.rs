@@ -410,3 +410,50 @@ echo "$dir/abc123-1.m4a"
     std::env::remove_var("COVIL_TOOLS_DIR");
     std::fs::remove_dir_all(base).ok();
 }
+
+#[test]
+fn live_stream_appears_and_ends() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let host_vault = Vault::new("anfitriao");
+    let a = Vault::new("ana");
+    let files = std::env::temp_dir().join(format!("covil-files-{}", rand::random::<u32>()));
+    let room = Arc::new(Mutex::new(room([9; 16])));
+    let host = rt
+        .block_on(crate::host::start(room, host_vault.public_key(), files))
+        .unwrap();
+    let inv = local_invite(&host, [9; 16]);
+    let rp: client::Repaint = Arc::new(|| {});
+    let (tx, ev) = crossbeam_channel::unbounded();
+    let (vtx, _v) = crossbeam_channel::unbounded::<VoicePacket>();
+    let c = client::connect(
+        rt.handle(),
+        inv,
+        a.signing_key(),
+        a.profile.clone(),
+        tx,
+        vtx,
+        rp,
+    );
+    wait(&ev, |e| matches!(e, NetEvent::Connected { .. }));
+    let url = "https://piik.example/r/1#v=abc".to_string();
+    c.cmd
+        .send(NetCommand::Msg(ClientMsg::AnnounceStream {
+            url: url.clone(),
+            title: "Elden Ring".into(),
+        }))
+        .unwrap();
+    wait(&ev, |e| {
+        matches!(e, NetEvent::Server(ServerMsg::MemberUpdated(m))
+            if m.live.as_ref().is_some_and(|l| l.url == url && l.title == "Elden Ring"))
+    });
+    wait(
+        &ev,
+        |e| matches!(e, NetEvent::Server(ServerMsg::Message(m)) if matches!(&m.kind, MessageKind::Stream { url: u } if *u == url)),
+    );
+    c.cmd.send(NetCommand::Msg(ClientMsg::EndStream)).unwrap();
+    wait(
+        &ev,
+        |e| matches!(e, NetEvent::Server(ServerMsg::MemberUpdated(m)) if m.key == a.public_key() && m.live.is_none()),
+    );
+    host.stop();
+}

@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const ALPN: &[u8] = b"covil/2";
 /// Id reservado para o bot de música na sala de voz.
 pub const BOT_ID: u32 = u32::MAX;
@@ -96,6 +96,15 @@ pub struct MemberInfo {
     pub in_voice: bool,
     pub muted: bool,
     pub deafened: bool,
+    /// Transmissão de tela ao vivo desta pessoa (se houver).
+    #[serde(default)]
+    pub live: Option<LiveStream>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct LiveStream {
+    pub url: String,
+    pub title: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -183,6 +192,7 @@ pub enum ClientMsg {
         url: String,
         title: String,
     },
+    EndStream,
     RequestFile {
         file_id: u64,
     },

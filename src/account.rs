@@ -99,6 +99,9 @@ pub struct Vault {
     /// Volume do bot de música só para você (0.0..=2.0).
     #[serde(default = "default_music_volume")]
     pub music_volume: f32,
+    /// Versão da interface já aplicada (para migrar o tema padrão).
+    #[serde(default)]
+    pub ui_v: u8,
 }
 
 fn default_music_volume() -> f32 {
@@ -126,6 +129,7 @@ impl Vault {
             piik_path: None,
             seen_guide: false,
             music_volume: default_music_volume(),
+            ui_v: 2,
         }
     }
 

@@ -331,6 +331,7 @@ async fn handle_conn(sh: Arc<Shared>, conn: Connection) -> Result<()> {
         in_voice: false,
         muted: false,
         deafened: false,
+        live: None,
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
@@ -588,6 +589,12 @@ async fn reader_loop(
                 if !(url.starts_with("https://") || url.starts_with("http://")) {
                     continue;
                 }
+                let title = clean_text(&title, 200);
+                let live = LiveStream {
+                    url: url.clone(),
+                    title: title.clone(),
+                };
+                update_member(sh, id, |m| m.live = Some(live));
                 push_message(
                     sh,
                     ChatMessage {
@@ -595,7 +602,7 @@ async fn reader_loop(
                         author_key: key,
                         author_name: name,
                         ts: now_unix(),
-                        text: clean_text(&title, 200),
+                        text: title,
                         reply_to: None,
                         edited: false,
                         attachments: vec![],
@@ -664,6 +671,9 @@ async fn reader_loop(
             ClientMsg::UpdateProfile(p) => {
                 let p = sanitize_profile(p);
                 update_member(sh, id, |m| m.profile = p);
+            }
+            ClientMsg::EndStream => {
+                update_member(sh, id, |m| m.live = None);
             }
             ClientMsg::VoiceState {
                 in_voice,

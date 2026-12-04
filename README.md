@@ -1,7 +1,5 @@
 # Covil
 
-Uma alternativa ao Discord focada em self-hosting e transmissão de tela simples e funcional.
-
 Chat, voz e transmissão de tela para jogar com os amigos. Feito em Rust, leve (um único executável de ~27 MB), sem servidor central e sem conta na nuvem.
 
 ## Por que é seguro
@@ -24,21 +22,21 @@ Chat, voz e transmissão de tela para jogar com os amigos. Feito em Rust, leve (
 - **Bot de música (DJ Covil)** que toca na sala de voz: YouTube, playlists do YouTube e playlists/álbuns do Spotify (abaixo).
 - Mensagens de até 20 mil caracteres, editar, apagar, responder, reagir.
 
-## Transmissão de tela (Piik embutido)
+## Transmissão de tela (motor do Piik, cara do Covil)
 
-O Covil usa o [Piik](https://github.com/TNTcraftHIM/Piik) (open source, MIT) para transmitir a tela: captura nativa de tela ou janela, com som, P2P e até 20 espectadores. Tudo acontece em **janelas do próprio Covil**, com um navegador embutido (WebView2 no Windows); ninguém precisa abrir o navegador nem instalar nada para assistir.
+A ligação fica no topo do chat, como no Discord: avatares grandes que acendem quando a pessoa fala, e as transmissões aparecem ali mesmo, dentro da janela do Covil.
 
-Para quem transmite, em **Transmitir tela** (topo do chat):
+Quem faz o trabalho pesado é o [Piik](https://github.com/TNTcraftHIM/Piik) (open source, MIT): captura nativa de tela ou janela, com som, P2P e até 20 espectadores. Mas a tela do Piik não aparece: o Covil roda a página dele num navegador embutido invisível (WebView2 no Windows), esconde tudo menos o vídeo e aperta os botões por você. O seletor de janelas, os controles e o "AO VIVO" são do Covil.
 
-1. Na primeira vez, clique em **Instalar Piik v2.6.1**. O Covil baixa o pacote oficial e confere o SHA-256 antes de instalar.
-2. Clique em **Começar a transmitir**. A janela "Covil — Sua transmissão" abre sozinha.
-3. Nela, clique em **Start sharing** e escolha a janela do jogo ou a tela.
-4. Clique em **Copy invite link**. O Covil percebe o link e posta a transmissão no chat sozinho.
-5. **Parar transmissão** fecha a janela, o Piik e o túnel juntos.
+Para transmitir:
 
-Quem assiste só clica em **▶ Assistir** no chat e a transmissão abre numa janela do Covil. O modo "só quem está na mesma casa" usa um certificado próprio do Piik, por isso esse abre no navegador normal.
+1. Na primeira vez, o Covil pede para instalar o motor (Piik v2.6.1, baixado do GitHub oficial e conferido por SHA-256).
+2. Na ligação, clique no **📺**. Escolha a janela do jogo ou a tela inteira no seletor do Covil.
+3. Pronto: você fica **AO VIVO** e a galera vê sua tela na ligação. Clique no 📺 de novo para parar.
 
-Se o Windows não tiver o "Microsoft Edge WebView2 Runtime" (Windows muito enxuto pode vir sem), o Covil avisa e abre no navegador; instalando o runtime grátis da Microsoft, a janela interna passa a funcionar.
+Para assistir: clique na transmissão no palco da ligação, em "AO VIVO AGORA" na lateral ou em **Assistir na ligação** no chat. Arraste a divisória para dar mais espaço à ligação, ou use ⛶ para a ligação ocupar a tela toda.
+
+O modo "só quem está na mesma casa" usa um certificado próprio do Piik, por isso esse abre no navegador normal. Se o Windows não tiver o "Microsoft Edge WebView2 Runtime" (Windows muito enxuto pode vir sem), o Covil cai para a janela antiga do Piik ou para o navegador.
 
 ## Bot de música (DJ Covil)
 
@@ -78,11 +76,13 @@ Ao abrir o app pela primeira vez, um guia explica a rede integrada e o básico; 
 - `src/client.rs` — conexão do membro, envio/recebimento de arquivos.
 - `src/voice.rs` — captura, Opus em Rust puro, mixagem, soundboard, aperte-para-falar.
 - `src/piik.rs` — instalação verificada e controle do Piik (modo sem navegador).
-- `src/webwin.rs` — janela de transmissão com navegador embutido (wry/WebView2), que repassa o link de convite ao Covil.
+- `src/stage.rs` + `src/assets/piik_inject.js` — palco da ligação: navegador embutido dentro da janela do Covil, com o script que esconde a interface do Piik e controla o motor dele.
+- `src/views_call.rs` — trilho de Covis, canais, palco da ligação (avatares, transmissões, controles) e seletor de tela.
+- `src/webwin.rs` — janela separada do Piik, usada só se o palco embutido não abrir.
 - `src/music.rs` / `src/spotify.rs` / `src/tools.rs` — DJ Covil: fila, yt-dlp, leitura do Spotify, decodificação (symphonia/Opus) e instalação verificada do yt-dlp + Deno.
 - `src/views_music.rs` — tela do DJ e guia de boas-vindas.
-- `src/app.rs` / `src/views.rs` / `src/theme.rs` — interface (egui).
-- `src/tests.rs` — testes ponta a ponta pela rede de verdade: anfitrião + 2 amigos trocando chat, reação, emoji, voz e um arquivo de 3 MB; convite falso e identidade falsa recusados; e o DJ tocando na sala de voz.
+- `src/app.rs` / `src/views.rs` / `src/theme.rs` — interface (egui), tema Brasa e fontes (Fira Sans e Poppins, licença OFL, em `src/assets/fonts`).
+- `src/tests.rs` — testes ponta a ponta pela rede de verdade: anfitrião + 2 amigos trocando chat, reação, emoji, voz e um arquivo de 3 MB; transmissão ao vivo aparecendo e encerrando; convite falso e identidade falsa recusados; e o DJ tocando na sala de voz.
 
 Rodar os testes: `cargo test`.
 
