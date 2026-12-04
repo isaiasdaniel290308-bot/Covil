@@ -193,7 +193,9 @@ impl GpuH264Encoder {
     }
 
     unsafe fn drain_events_nonblocking(&mut self) {
-        let Some(gen) = &self.event_gen else { return };
+        let Some(gen) = self.event_gen.clone() else {
+            return;
+        };
         while let Ok(ev) = gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
             if let Ok(t) = ev.GetType() {
                 if t == METransformNeedInput.0 as u32 {
@@ -220,7 +222,7 @@ impl GpuH264Encoder {
             }
 
             // Em MFTs assíncronos (NVENC/AMF), aguarda o sinal METransformNeedInput.
-            if let Some(gen) = &self.event_gen {
+            if let Some(gen) = self.event_gen.clone() {
                 self.drain_events_nonblocking();
                 let mut spins = 0;
                 while self.need_inputs == 0 && spins < 8 {
@@ -259,23 +261,21 @@ impl GpuH264Encoder {
             self.mft.ProcessInput(0, &sample, 0)?;
 
             // Em MFTs assíncronos, coleta o METransformHaveOutput (se disponível).
-            if self.event_gen.is_some() {
+            if let Some(gen) = self.event_gen.clone() {
                 self.drain_events_nonblocking();
                 if self.have_outputs == 0 {
-                    if let Some(gen) = &self.event_gen {
-                        for _ in 0..4 {
-                            if let Ok(ev) = gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) {
-                                if let Ok(t) = ev.GetType() {
-                                    if t == METransformNeedInput.0 as u32 {
-                                        self.need_inputs += 1;
-                                    } else if t == METransformHaveOutput.0 as u32 {
-                                        self.have_outputs += 1;
-                                        break;
-                                    }
+                    for _ in 0..4 {
+                        if let Ok(ev) = gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) {
+                            if let Ok(t) = ev.GetType() {
+                                if t == METransformNeedInput.0 as u32 {
+                                    self.need_inputs += 1;
+                                } else if t == METransformHaveOutput.0 as u32 {
+                                    self.have_outputs += 1;
+                                    break;
                                 }
-                            } else {
-                                break;
                             }
+                        } else {
+                            break;
                         }
                     }
                 }
