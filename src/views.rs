@@ -2365,6 +2365,58 @@ impl App {
         for preset in StreamPreset::ALL {
             ui.radio_value(&mut self.stream_preset, preset, preset.label());
         }
+        ui.add_space(10.0);
+        if crate::tools::ffmpeg_installed() {
+            ui.label(
+                RichText::new("✔ Motor GPU (FFmpeg) instalado — NVIDIA NVENC / AMD AMF / Intel QSV e DJ instantâneo ativos.")
+                    .small()
+                    .color(Color32::from_rgb(35, 165, 90)),
+            );
+        } else {
+            let st = self.tools_install.lock().clone();
+            ui.label(
+                RichText::new("⚡ Motor GPU 60 FPS (FFmpeg) ainda não instalado")
+                    .strong()
+                    .color(Color32::from_rgb(240, 178, 50)),
+            );
+            ui.label(
+                RichText::new("Baixe uma única vez para liberar captura 60 FPS na GPU (NVIDIA e AMD) e streaming instantâneo no DJ Covil.")
+                    .small()
+                    .color(theme.muted()),
+            );
+            ui.add_space(4.0);
+            if st.running {
+                ui.add(
+                    egui::ProgressBar::new(st.progress)
+                        .text(&st.step)
+                        .animate(true),
+                );
+            } else {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Instalar motor GPU (FFmpeg)")
+                                .font(crate::theme::bold_font(13.0))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(theme.accent()),
+                    )
+                    .clicked()
+                {
+                    crate::tools::start_install_ffmpeg(
+                        self.tools_install.clone(),
+                        self.repaint.clone(),
+                    );
+                }
+                if let Some(err) = &st.error {
+                    ui.label(
+                        RichText::new(format!("Erro: {err}"))
+                            .small()
+                            .color(Color32::from_rgb(242, 63, 67)),
+                    );
+                }
+            }
+        }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             if self.capturer.is_none() {

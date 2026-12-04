@@ -5,7 +5,6 @@
 mod account;
 mod app;
 mod client;
-mod gpu_enc;
 mod host;
 mod invite;
 mod music;

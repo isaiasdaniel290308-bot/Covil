@@ -1226,7 +1226,10 @@ impl App {
         self.stage_full = on;
         if self.os_fullscreen != on {
             self.os_fullscreen = on;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+            // Usa Maximized em vez de Fullscreen nativo (evita bug de escala/borrão OpenGL no Windows).
+            if on {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
         }
     }
 

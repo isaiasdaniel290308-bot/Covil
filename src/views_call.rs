@@ -1602,7 +1602,7 @@ impl App {
             .open(open)
             .collapsible(false)
             .resizable(false)
-            .fixed_size([560.0, 440.0])
+            .fixed_size([560.0, 500.0])
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label(
@@ -1635,6 +1635,73 @@ impl App {
                     &mut self.share_with_audio,
                     "Compartilhar som do sistema (exclui o som do Covil, sem eco)",
                 );
+                ui.add_space(6.0);
+                // Status do motor GPU (FFmpeg: NVIDIA NVENC / AMD AMF / Intel QSV).
+                if crate::tools::ffmpeg_installed() {
+                    ui.label(
+                        RichText::new("✔ Motor GPU (FFmpeg) pronto — NVIDIA NVENC / AMD AMF / Intel QSV + DJ instantâneo")
+                            .small()
+                            .color(Color32::from_rgb(35, 165, 90)),
+                    );
+                } else {
+                    let st = self.tools_install.lock().clone();
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(240, 178, 50, 22))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(240, 178, 50)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("⚡ Motor GPU 60 FPS não instalado")
+                                            .font(bold_font(12.5))
+                                            .color(Color32::from_rgb(240, 178, 50)),
+                                    );
+                                    ui.label(
+                                        RichText::new("Instale o FFmpeg (1 clique) para 60 FPS reais na GPU NVIDIA/AMD e DJ instantâneo.")
+                                            .small()
+                                            .color(theme.muted()),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if !st.running
+                                        && ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("Instalar motor GPU")
+                                                        .font(bold_font(12.0))
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(theme.accent())
+                                                .corner_radius(CornerRadius::same(12)),
+                                            )
+                                            .clicked()
+                                    {
+                                        crate::tools::start_install_ffmpeg(
+                                            self.tools_install.clone(),
+                                            self.repaint.clone(),
+                                        );
+                                    }
+                                });
+                            });
+                            if st.running {
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::ProgressBar::new(st.progress)
+                                        .text(&st.step)
+                                        .animate(true),
+                                );
+                            } else if let Some(err) = &st.error {
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(format!("Erro: {err}"))
+                                        .small()
+                                        .color(Color32::from_rgb(242, 63, 67)),
+                                );
+                            }
+                        });
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     for (idx, label) in [

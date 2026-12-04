@@ -351,45 +351,96 @@ impl MusicBot {
                 std::thread::sleep(Duration::from_millis(150));
                 continue;
             };
-            self.set_status(format!("Baixando: {}", track.title));
             let cached = self.inner.lock().prefetched.remove(&track.uid);
-            let path = match cached {
-                Some(p) if p.is_file() => Ok(p),
-                _ => download(&track.source, &self.cache, &|| self.cancelled()),
-            };
-            let finished_naturally = match path {
-                Err(e) => {
-                    if !self.cancelled() {
-                        self.say(format!("⚠ Não consegui tocar \"{}\": {e:#}", track.title));
+            let mut handled_stream = false;
+            let mut finished_naturally = false;
+
+            // Streaming instantâneo via FFmpeg (começa a tocar em ~2-3s sem esperar baixar tudo).
+            if cached.is_none() && crate::tools::ffmpeg_installed() {
+                self.set_status(format!("Conectando: {}", track.title));
+                match resolve_stream_url(&track.source, &|| self.cancelled()) {
+                    Ok(url) => {
+                        self.set_status(String::new());
+                        self.say(format!(
+                            "🎶 Tocando agora: {} (pedida por {})",
+                            track_line(&track),
+                            track.requested_by
+                        ));
+                        match self.play_stream(&url) {
+                            Ok(natural) => {
+                                handled_stream = true;
+                                finished_naturally = natural;
+                                if natural {
+                                    let mut i = self.inner.lock();
+                                    if i.loop_mode == LoopMode::Track {
+                                        let mut again = track.clone();
+                                        again.uid = rand::random();
+                                        i.queue.push_front(again);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                if self.cancelled() {
+                                    handled_stream = true;
+                                } else {
+                                    // Cai para o download completo caso o stream falhe.
+                                    eprintln!("dj stream fallback: {e:#}");
+                                }
+                            }
+                        }
                     }
-                    false
+                    Err(e) => {
+                        if self.cancelled() {
+                            handled_stream = true;
+                        } else {
+                            eprintln!("dj resolve_stream_url fallback: {e:#}");
+                        }
+                    }
                 }
-                Ok(path) => {
-                    self.set_status(String::new());
-                    self.say(format!(
-                        "🎶 Tocando agora: {} (pedida por {})",
-                        track_line(&track),
-                        track.requested_by
-                    ));
-                    self.prefetch_next();
-                    let r = self.play_file(&path);
-                    let natural = matches!(r, Ok(true));
-                    if let Err(e) = r {
-                        self.say(format!("⚠ Erro ao tocar \"{}\": {e:#}", track.title));
+            }
+
+            if !handled_stream {
+                self.set_status(format!("Baixando: {}", track.title));
+                let path = match cached {
+                    Some(p) if p.is_file() => Ok(p),
+                    _ => download(&track.source, &self.cache, &|| self.cancelled()),
+                };
+                finished_naturally = match path {
+                    Err(e) => {
+                        if !self.cancelled() {
+                            self.say(format!("⚠ Não consegui tocar \"{}\": {e:#}", track.title));
+                        }
+                        false
                     }
-                    // Repetir música: reaproveita o arquivo.
-                    let mut i = self.inner.lock();
-                    if natural && i.loop_mode == LoopMode::Track {
-                        let mut again = track.clone();
-                        again.uid = rand::random();
-                        i.prefetched.insert(again.uid, path);
-                        i.queue.push_front(again);
-                    } else {
-                        let _ = std::fs::remove_file(&path);
+                    Ok(path) => {
+                        self.set_status(String::new());
+                        self.say(format!(
+                            "🎶 Tocando agora: {} (pedida por {})",
+                            track_line(&track),
+                            track.requested_by
+                        ));
+                        if !crate::tools::ffmpeg_installed() {
+                            self.prefetch_next();
+                        }
+                        let r = self.play_file(&path);
+                        let natural = matches!(r, Ok(true));
+                        if let Err(e) = r {
+                            self.say(format!("⚠ Erro ao tocar \"{}\": {e:#}", track.title));
+                        }
+                        // Repetir música: reaproveita o arquivo.
+                        let mut i = self.inner.lock();
+                        if natural && i.loop_mode == LoopMode::Track {
+                            let mut again = track.clone();
+                            again.uid = rand::random();
+                            i.prefetched.insert(again.uid, path);
+                            i.queue.push_front(again);
+                        } else {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        natural
                     }
-                    natural
-                }
-            };
+                };
+            }
             {
                 let mut i = self.inner.lock();
                 if finished_naturally && i.loop_mode == LoopMode::Queue {
@@ -498,6 +549,146 @@ impl MusicBot {
                 self.push_state();
             }
         }
+    }
+
+    /// Toca direto da URL via FFmpeg (streaming instantâneo com buffer de 1 s).
+    /// Ok(true) = terminou sozinho; Ok(false) = pulado/parado.
+    fn play_stream(&self, url: &str) -> Result<bool> {
+        let mut cmd = crate::tools::ffmpeg_command()?;
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_delay_max",
+            "3",
+            "-i",
+            url,
+            "-vn",
+            "-f",
+            "f32le",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+        let mut child = cmd.spawn().context("não consegui rodar o FFmpeg")?;
+        let mut stdout = child.stdout.take().ok_or_else(|| anyhow!("ffmpeg sem stdout"))?;
+
+        // Buffer de até 50 quadros (1 segundo) absorve oscilações da rede sem travar skip/stop.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(50);
+        let reader = std::thread::spawn(move || {
+            let bytes_per_frame = FRAME * 4;
+            let mut raw = vec![0u8; bytes_per_frame];
+            loop {
+                let mut got = 0usize;
+                while got < bytes_per_frame {
+                    match stdout.read(&mut raw[got..]) {
+                        Ok(0) => {
+                            if got >= 4 {
+                                // Completa o último quadro parcial com silêncio.
+                                raw[got..].fill(0);
+                                let mut pcm = Vec::with_capacity(FRAME);
+                                for ch in raw.chunks_exact(4) {
+                                    pcm.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                                }
+                                let _ = tx.send(pcm);
+                            }
+                            return;
+                        }
+                        Ok(n) => got += n,
+                        Err(_) => return,
+                    }
+                }
+                let mut pcm = Vec::with_capacity(FRAME);
+                for ch in raw.chunks_exact(4) {
+                    pcm.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                }
+                if tx.send(pcm).is_err() {
+                    return;
+                }
+            }
+        });
+
+        let mut enc = opus_pure::OpusEncoder::new(RATE as i32, 1, opus_pure::Application::Audio)
+            .map_err(|e| anyhow!("opus: {e:?}"))?;
+        enc.bitrate_bps = 128_000;
+        let mut packet = vec![0u8; opus_pure::MAX_PACKET_BYTES];
+        let mut seq: u16 = 0;
+        let mut sent: u64 = 0;
+        let mut next = Instant::now();
+        let mut last_state = Instant::now();
+        let start = Instant::now();
+
+        let result = loop {
+            if self.cancelled() {
+                break Ok(false);
+            }
+            let (paused, volume) = {
+                let i = self.inner.lock();
+                (i.paused, i.volume)
+            };
+            if paused {
+                std::thread::sleep(Duration::from_millis(30));
+                next = Instant::now();
+                continue;
+            }
+            let now = Instant::now();
+            if now < next {
+                std::thread::sleep((next - now).min(Duration::from_millis(10)));
+                continue;
+            }
+            if now > next + Duration::from_millis(200) {
+                next = now;
+            }
+            let mut frame = match rx.recv_timeout(Duration::from_millis(30)) {
+                Ok(f) => f,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if sent == 0 && start.elapsed() > Duration::from_secs(15) {
+                        break Err(anyhow!("stream demorou demais para responder"));
+                    }
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    if sent == 0 {
+                        break Err(anyhow!("stream encerrou sem áudio"));
+                    }
+                    break Ok(true);
+                }
+            };
+            let gain = volume as f32 / 100.0 * 0.75;
+            for x in frame.iter_mut() {
+                *x = (*x * gain).clamp(-1.0, 1.0);
+            }
+            if let Ok(n) = enc.encode(&frame, FRAME, &mut packet) {
+                let mut out = Vec::with_capacity(n + 2);
+                out.extend_from_slice(&seq.to_le_bytes());
+                out.extend_from_slice(&packet[..n]);
+                (self.emit)(MusicEvent::Audio(out));
+                seq = seq.wrapping_add(1);
+            }
+            sent += 1;
+            next += Duration::from_millis(20);
+            if last_state.elapsed() > Duration::from_secs(1) {
+                last_state = Instant::now();
+                self.inner.lock().position = (sent / 50) as u32;
+                self.push_state();
+            }
+        };
+
+        drop(rx);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = reader.join();
+        result
     }
 }
 
@@ -617,6 +808,65 @@ pub fn resolve(query: &str, who: &str) -> Result<(String, Vec<Track>)> {
         .and_then(|e| track_from(e, who))
         .ok_or_else(|| anyhow!("nenhum resultado no YouTube"))?;
     Ok((t.title.clone(), vec![t]))
+}
+
+/// Obtém a URL direta de áudio sem baixar o arquivo (para streaming via FFmpeg).
+fn resolve_stream_url(source: &str, cancel: &dyn Fn() -> bool) -> Result<String> {
+    let mut cmd = crate::tools::ytdlp_command()?;
+    cmd.args([
+        "-f",
+        "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
+        "--no-playlist",
+        "--no-warnings",
+        "-g",
+        "--",
+        source,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn().context("não consegui rodar o yt-dlp")?;
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let out_t = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stdout.read_to_string(&mut s);
+        s
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+    let started = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if cancel() || started.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("cancelado");
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    let out = out_t.join().unwrap_or_default();
+    let err = err_t.join().unwrap_or_default();
+    if !status.success() {
+        let line = err
+            .lines()
+            .rev()
+            .find(|l| l.contains("ERROR"))
+            .unwrap_or("o yt-dlp falhou");
+        bail!("{}", line.trim_start_matches("ERROR:").trim());
+    }
+    let url = out
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("http://") || l.starts_with("https://"))
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("yt-dlp não retornou URL de áudio"))?;
+    Ok(url)
 }
 
 /// Baixa só o áudio. Pode ser cancelado (pular/parar) no meio.

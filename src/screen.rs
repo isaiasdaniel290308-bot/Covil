@@ -1,10 +1,11 @@
-//! Motor nativo de transmissão de tela do Covil (Windows Graphics Capture + OpenH264 + WASAPI).
+//! Motor nativo de transmissão de tela do Covil (FFmpeg GPU NVENC/AMF/QSV + WASAPI).
 //!
-//! - Captura de tela/janela via Windows Graphics Capture (GPU) desacoplada da codificação.
-//! - Redimensionamento + conversão RGBA -> YUV420 fundidos em uma única passada sem alocação por quadro.
-//! - Codificação H.264 multi-thread de baixa latência (OpenH264) sobre Iroh QUIC.
-//! - Captura de áudio do sistema via WASAPI Process Loopback EXCLUINDO o próprio processo do Covil
-//!   (captura o som do jogo/navegador sem dar eco na voz dos amigos).
+//! - Quando o FFmpeg está instalado (1 clique pelo próprio Covil), usa captura
+//!   direta da GPU (`ddagrab`) + codificação de hardware (`h264_nvenc` na NVIDIA,
+//!   `h264_amf` na AMD, `h264_qsv` na Intel) para 60 FPS reais com quase 0% de CPU.
+//! - Se o FFmpeg ainda não estiver instalado, cai automaticamente para captura
+//!   Windows Graphics Capture + OpenH264 na CPU.
+//! - Captura áudio do sistema via WASAPI Process Loopback EXCLUINDO o processo do Covil.
 
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -17,8 +18,10 @@ use openh264::formats::{YUVSlices, YUVSource};
 use openh264::OpenH264API;
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
+use std::io::Read;
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc as tokio_mpsc;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
@@ -79,10 +82,10 @@ impl StreamPreset {
 
     pub fn bitrate_bps(self) -> u32 {
         match self {
-            Self::Light => 1_800_000,
-            Self::Balanced => 3_500_000,
-            Self::High => 4_500_000,
-            Self::Ultra => 6_500_000,
+            Self::Light => 2_000_000,
+            Self::Balanced => 4_000_000,
+            Self::High => 5_000_000,
+            Self::Ultra => 7_500_000,
         }
     }
 }
@@ -121,7 +124,7 @@ impl CaptureSource {
     }
 }
 
-/// Lista monitores e janelas visíveis capturáveis pelo Windows Graphics Capture.
+/// Lista monitores e janelas visíveis capturáveis.
 pub fn list_sources() -> (Vec<CaptureSource>, Vec<CaptureSource>) {
     let mut monitors = Vec::new();
     if let Ok(list) = Monitor::enumerate() {
@@ -188,14 +191,310 @@ pub struct DecodedFrame {
 
 pub type SharedFrame = Arc<Mutex<Option<DecodedFrame>>>;
 
+// ------------------------- Motor GPU FFmpeg (NVENC / AMF / QSV) -------------------------
+
+fn detect_ffmpeg_encoder() -> (&'static str, &'static str) {
+    static DETECTED: OnceLock<(&'static str, &'static str)> = OnceLock::new();
+    *DETECTED.get_or_init(|| {
+        let candidates = [
+            ("h264_nvenc", "GPU • NVENC"),
+            ("h264_amf", "GPU • AMF"),
+            ("h264_qsv", "GPU • Intel"),
+        ];
+        for (enc, badge) in candidates {
+            if let Ok(mut cmd) = crate::tools::ffmpeg_command() {
+                let ok = cmd
+                    .args([
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "color=black:s=256x256:d=0.05",
+                        "-frames:v",
+                        "1",
+                        "-c:v",
+                        enc,
+                        "-f",
+                        "null",
+                        "-",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if ok {
+                    return (enc, badge);
+                }
+            }
+        }
+        ("libx264", "CPU • x264")
+    })
+}
+
+fn spawn_ffmpeg_capture(
+    source: &CaptureSource,
+    preset: StreamPreset,
+    enc: &str,
+) -> Result<Child> {
+    let mut cmd = crate::tools::ffmpeg_command()?;
+    let fps = preset.fps();
+    let max_h = preset.max_height();
+    let bps = preset.bitrate_bps();
+    let buf = bps / 2;
+    let gop = fps; // 1 keyframe por segundo: entrada instantânea para amigos sem travar
+
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+
+    match source {
+        CaptureSource::Monitor { index, .. } => {
+            let out_idx = index.saturating_sub(1);
+            cmd.args([
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("ddagrab=output_idx={out_idx}:framerate={fps}:draw_mouse=1"),
+                "-vf",
+                &format!(
+                    "hwdownload,format=bgra,scale=-2:'min({max_h},ih)':flags=fast_bilinear,format=nv12"
+                ),
+            ]);
+        }
+        CaptureSource::Window { title, .. } => {
+            cmd.args([
+                "-f",
+                "gdigrab",
+                "-framerate",
+                &fps.to_string(),
+                "-draw_mouse",
+                "1",
+                "-i",
+                &format!("title={title}"),
+                "-vf",
+                &format!("scale=-2:'min({max_h},ih)':flags=fast_bilinear,format=nv12"),
+            ]);
+        }
+    }
+
+    match enc {
+        "h264_nvenc" => {
+            cmd.args([
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p1",
+                "-tune",
+                "ull",
+                "-zerolatency",
+                "1",
+                "-rc",
+                "cbr",
+                "-b:v",
+                &bps.to_string(),
+                "-maxrate",
+                &bps.to_string(),
+                "-bufsize",
+                &buf.to_string(),
+                "-g",
+                &gop.to_string(),
+                "-bf",
+                "0",
+                "-profile:v",
+                "baseline",
+            ]);
+        }
+        "h264_amf" => {
+            cmd.args([
+                "-c:v",
+                "h264_amf",
+                "-usage",
+                "ultralowlatency",
+                "-quality",
+                "speed",
+                "-rc",
+                "cbr",
+                "-b:v",
+                &bps.to_string(),
+                "-maxrate",
+                &bps.to_string(),
+                "-bufsize",
+                &buf.to_string(),
+                "-g",
+                &gop.to_string(),
+                "-bf",
+                "0",
+                "-profile:v",
+                "constrained_baseline",
+            ]);
+        }
+        "h264_qsv" => {
+            cmd.args([
+                "-c:v",
+                "h264_qsv",
+                "-preset",
+                "veryfast",
+                "-b:v",
+                &bps.to_string(),
+                "-maxrate",
+                &bps.to_string(),
+                "-bufsize",
+                &buf.to_string(),
+                "-g",
+                &gop.to_string(),
+                "-bf",
+                "0",
+                "-profile:v",
+                "baseline",
+            ]);
+        }
+        _ => {
+            cmd.args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-b:v",
+                &bps.to_string(),
+                "-maxrate",
+                &bps.to_string(),
+                "-bufsize",
+                &buf.to_string(),
+                "-g",
+                &gop.to_string(),
+                "-bf",
+                "0",
+                "-profile:v",
+                "baseline",
+            ]);
+        }
+    }
+
+    cmd.args(["-f", "h264", "pipe:1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    cmd.spawn()
+        .map_err(|e| anyhow!("não consegui iniciar o FFmpeg: {e}"))
+}
+
+/// Encontra o próximo start code Annex-B (`00 00 00 01` ou `00 00 01`).
+fn find_start_code(buf: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut i = from;
+    while i + 3 <= buf.len() {
+        if buf[i] == 0 && buf[i + 1] == 0 {
+            if buf[i + 2] == 1 {
+                return Some((i, 3));
+            }
+            if i + 4 <= buf.len() && buf[i + 2] == 0 && buf[i + 3] == 1 {
+                return Some((i, 4));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn run_ffmpeg_reader_thread(
+    mut child: Child,
+    width: u16,
+    height: u16,
+    out_tx: tokio_mpsc::Sender<VideoPacket>,
+    preview_tx: Sender<VideoPacket>,
+    stopped: Arc<AtomicBool>,
+    live_fps: Arc<AtomicU32>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+) {
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        stopped.store(true, Ordering::Relaxed);
+        return;
+    };
+
+    let mut raw = vec![0u8; 64 * 1024];
+    let mut acc: Vec<u8> = Vec::with_capacity(256 * 1024);
+    let mut frame_buf: Vec<u8> = Vec::with_capacity(128 * 1024);
+    let mut frame_has_vcl = false;
+    let mut frame_is_kf = false;
+    let mut fps_win = Instant::now();
+    let mut fps_count = 0u32;
+
+    while !stopped.load(Ordering::Relaxed) {
+        let n = match stdout.read(&mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        acc.extend_from_slice(&raw[..n]);
+
+        // Extrai NAL units completos do buffer acumulado.
+        loop {
+            let Some((start, sc_len)) = find_start_code(&acc, 0) else {
+                break;
+            };
+            let Some((next, _)) = find_start_code(&acc, start + sc_len) else {
+                if start > 0 {
+                    acc.drain(..start);
+                }
+                break;
+            };
+            let nal_header_idx = start + sc_len;
+            if nal_header_idx < next {
+                let nal_type = acc[nal_header_idx] & 0x1F;
+                let is_vcl = nal_type == 1 || nal_type == 5;
+                // Se já acumulamos um frame VCL e chegou outro NAL (novo SPS/PPS/slice), fecha o frame anterior.
+                if frame_has_vcl && (is_vcl || nal_type == 7 || nal_type == 8 || nal_type == 9) {
+                    let data = std::mem::take(&mut frame_buf);
+                    let pkt = VideoPacket {
+                        from: 0,
+                        keyframe: frame_is_kf,
+                        width,
+                        height,
+                        data,
+                    };
+                    let _ = preview_tx.try_send(pkt.clone());
+                    let _ = out_tx.try_send(pkt);
+                    frame_has_vcl = false;
+                    frame_is_kf = false;
+
+                    fps_count += 1;
+                    if fps_win.elapsed() >= Duration::from_secs(1) {
+                        live_fps.store(fps_count, Ordering::Relaxed);
+                        fps_count = 0;
+                        fps_win = Instant::now();
+                        repaint();
+                    }
+                }
+                frame_buf.extend_from_slice(&acc[start..next]);
+                if is_vcl {
+                    frame_has_vcl = true;
+                    if nal_type == 5 {
+                        frame_is_kf = true;
+                    }
+                }
+            }
+            acc.drain(..next);
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    live_fps.store(0, Ordering::Relaxed);
+    stopped.store(true, Ordering::Relaxed);
+    repaint();
+}
+
+// ------------------------- Fallback CPU (WGC + OpenH264) -------------------------
+
 struct RawFrame {
     width: usize,
     height: usize,
     rgba: Vec<u8>,
 }
 
-/// Slot de "último quadro" entre a thread de captura e a thread de codificação.
-/// Se o encoder ainda estiver ocupado, o quadro antigo é sobrescrito — zero atraso.
 struct FrameSlot {
     latest: Mutex<Option<RawFrame>>,
     notify: Condvar,
@@ -306,7 +605,7 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_encoder_thread(
+fn run_cpu_encoder_thread(
     preset: StreamPreset,
     slot: Arc<FrameSlot>,
     out_tx: tokio_mpsc::Sender<VideoPacket>,
@@ -314,14 +613,26 @@ fn run_encoder_thread(
     force_keyframe: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     live_fps: Arc<AtomicU32>,
-    encoder_name: Arc<Mutex<String>>,
     repaint: Arc<dyn Fn() + Send + Sync>,
 ) {
-    let mut gpu_enc: Option<crate::gpu_enc::GpuH264Encoder> = None;
-    let mut gpu_failed = false;
-    let mut cpu_enc: Option<Encoder> = None;
+    let cfg = EncoderConfig::new()
+        .usage_type(UsageType::CameraVideoRealTime)
+        .rate_control_mode(RateControlMode::Bitrate)
+        .bitrate(BitRate::from_bps(preset.bitrate_bps()))
+        .max_frame_rate(FrameRate::from_hz(preset.fps() as f32))
+        .intra_frame_period(IntraFramePeriod::from_num_frames(preset.fps() as u32 * 2))
+        .complexity(Complexity::Low)
+        .num_threads(4)
+        .background_detection(false)
+        .adaptive_quantization(false)
+        .scene_change_detect(false)
+        .skip_frames(true);
+    let api = OpenH264API::from_source();
+    let Ok(mut encoder) = Encoder::with_api_config(api, cfg) else {
+        stopped.store(true, Ordering::Relaxed);
+        return;
+    };
 
-    let mut nv12_buf: Vec<u8> = Vec::new();
     let mut y_buf: Vec<u8> = Vec::new();
     let mut u_buf: Vec<u8> = Vec::new();
     let mut v_buf: Vec<u8> = Vec::new();
@@ -337,7 +648,6 @@ fn run_encoder_thread(
         }
         let (dst_w, dst_h) = target_dims(raw.width, raw.height, preset.max_height() as usize);
 
-        // Prévia local nítida na resolução alvo (720p/1080p) a ~30 FPS — sem borrar em tela cheia!
         if last_preview.elapsed() >= Duration::from_millis(30) {
             last_preview = Instant::now();
             let prev_slice: &[u8] = if dst_w == raw.width && dst_h == raw.height {
@@ -370,130 +680,56 @@ fn run_encoder_thread(
             repaint();
         }
 
-        let want_kf = force_keyframe.swap(false, Ordering::AcqRel);
-
-        // 1) Tenta usar o codificador H.264 da GPU (NVIDIA NVENC / AMD AMF / Intel QuickSync).
-        if !gpu_failed {
-            let need_init = gpu_enc
-                .as_ref()
-                .is_none_or(|g| g.dimensions() != (dst_w as u32, dst_h as u32));
-            if need_init {
-                gpu_enc = None;
-                match crate::gpu_enc::GpuH264Encoder::new(
-                    dst_w as u32,
-                    dst_h as u32,
-                    preset.fps() as u32,
-                    preset.bitrate_bps(),
-                ) {
-                    Ok(g) => {
-                        *encoder_name.lock() = g.badge.clone();
-                        gpu_enc = Some(g);
-                    }
-                    Err(_) => {
-                        gpu_failed = true;
-                    }
-                }
-            }
+        if force_keyframe.swap(false, Ordering::AcqRel) {
+            encoder.force_intra_frame();
         }
-
-        let encoded: Option<(Vec<u8>, bool)> = if let Some(g) = gpu_enc.as_mut() {
-            downscale_rgba_to_nv12(&raw.rgba, raw.width, raw.height, dst_w, dst_h, &mut nv12_buf);
-            match g.encode_nv12(&nv12_buf, want_kf) {
-                Ok(res) => res,
-                Err(_) => {
-                    // Driver recusou: cai automaticamente para OpenH264 na CPU sem encerrar a live.
-                    gpu_enc = None;
-                    gpu_failed = true;
-                    None
-                }
-            }
-        } else {
-            None
+        downscale_rgba_to_i420(
+            &raw.rgba,
+            raw.width,
+            raw.height,
+            dst_w,
+            dst_h,
+            &mut y_buf,
+            &mut u_buf,
+            &mut v_buf,
+        );
+        let yuv = YUVSlices::new(
+            (&y_buf, &u_buf, &v_buf),
+            (dst_w, dst_h),
+            (dst_w, dst_w / 2, dst_w / 2),
+        );
+        let Ok(bs) = encoder.encode(&yuv) else {
+            continue;
         };
-
-        // 2) Fallback automático para OpenH264 multi-thread na CPU se a GPU não estiver disponível.
-        let encoded = if let Some(e) = encoded {
-            Some(e)
-        } else if gpu_failed {
-            if cpu_enc.is_none() {
-                let cfg = EncoderConfig::new()
-                    .usage_type(UsageType::CameraVideoRealTime)
-                    .rate_control_mode(RateControlMode::Bitrate)
-                    .bitrate(BitRate::from_bps(preset.bitrate_bps()))
-                    .max_frame_rate(FrameRate::from_hz(preset.fps() as f32))
-                    .intra_frame_period(IntraFramePeriod::from_num_frames(preset.fps() as u32 * 2))
-                    .complexity(Complexity::Low)
-                    .num_threads(4)
-                    .background_detection(false)
-                    .adaptive_quantization(false)
-                    .scene_change_detect(false)
-                    .skip_frames(true);
-                let api = OpenH264API::from_source();
-                if let Ok(e) = Encoder::with_api_config(api, cfg) {
-                    *encoder_name.lock() = "CPU • H.264".into();
-                    cpu_enc = Some(e);
-                }
-            }
-            if let Some(enc) = cpu_enc.as_mut() {
-                downscale_rgba_to_i420(
-                    &raw.rgba,
-                    raw.width,
-                    raw.height,
-                    dst_w,
-                    dst_h,
-                    &mut y_buf,
-                    &mut u_buf,
-                    &mut v_buf,
-                );
-                if want_kf {
-                    enc.force_intra_frame();
-                }
-                let yuv = YUVSlices::new(
-                    (&y_buf, &u_buf, &v_buf),
-                    (dst_w, dst_h),
-                    (dst_w, dst_w / 2, dst_w / 2),
-                );
-                enc.encode(&yuv).ok().and_then(|bs| {
-                    let ft = bs.frame_type();
-                    if matches!(ft, FrameType::Skip | FrameType::Invalid) {
-                        return None;
-                    }
-                    let data = bs.to_vec();
-                    if data.is_empty() {
-                        return None;
-                    }
-                    Some((data, matches!(ft, FrameType::IDR | FrameType::I)))
-                })
-            } else {
-                None
-            }
-        } else {
-            None
+        let ft = bs.frame_type();
+        if matches!(ft, FrameType::Skip | FrameType::Invalid) {
+            continue;
+        }
+        let data = bs.to_vec();
+        if data.is_empty() {
+            continue;
+        }
+        let pkt = VideoPacket {
+            from: 0,
+            keyframe: matches!(ft, FrameType::IDR | FrameType::I),
+            width: dst_w as u16,
+            height: dst_h as u16,
+            data,
         };
+        let _ = out_tx.try_send(pkt);
 
-        if let Some((data, keyframe)) = encoded {
-            let pkt = VideoPacket {
-                from: 0,
-                keyframe,
-                width: dst_w as u16,
-                height: dst_h as u16,
-                data,
-            };
-            let _ = out_tx.try_send(pkt);
-
-            fps_count += 1;
-            if fps_win.elapsed() >= Duration::from_secs(1) {
-                live_fps.store(fps_count, Ordering::Relaxed);
-                fps_count = 0;
-                fps_win = Instant::now();
-            }
+        fps_count += 1;
+        if fps_win.elapsed() >= Duration::from_secs(1) {
+            live_fps.store(fps_count, Ordering::Relaxed);
+            fps_count = 0;
+            fps_win = Instant::now();
         }
     }
     live_fps.store(0, Ordering::Relaxed);
 }
 
-/// Captura o áudio do sistema via WASAPI Process Loopback EXCLUINDO o processo do próprio Covil.
-/// Assim, o som do jogo/navegador vai limpo para os amigos sem dar eco na voz nem no DJ.
+// ------------------------- Áudio do Sistema (WASAPI Excluindo Covil) -------------------------
+
 fn run_system_audio_thread(
     audio_tx: tokio_mpsc::UnboundedSender<Vec<u8>>,
     stopped: Arc<AtomicBool>,
@@ -503,7 +739,6 @@ fn run_system_audio_thread(
         return;
     }
     let pid = std::process::id();
-    // include_tree = false => PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE (exclui o Covil!)
     let Ok(mut client) = AudioClient::new_application_loopback_client(pid, false) else {
         return;
     };
@@ -533,7 +768,7 @@ fn run_system_audio_thread(
         return;
     }
 
-    const FRAME_SAMPLES: usize = 960; // 20 ms a 48 kHz
+    const FRAME_SAMPLES: usize = 960;
     const FRAME_BYTES: usize = FRAME_SAMPLES * 4;
     let mut byte_queue: VecDeque<u8> = VecDeque::with_capacity(FRAME_BYTES * 8);
     let mut pcm = [0.0f32; FRAME_SAMPLES];
@@ -552,7 +787,6 @@ fn run_system_audio_thread(
                 break;
             }
         }
-        // Evita acúmulo de atraso (>120 ms).
         if byte_queue.len() > FRAME_BYTES * 6 {
             let excess = byte_queue.len() - FRAME_BYTES * 2;
             byte_queue.drain(..excess - (excess % 4));
@@ -568,7 +802,6 @@ fn run_system_audio_thread(
                 sum_sq += v * v;
                 *sample = v;
             }
-            // Pula silêncio absoluto para economizar banda.
             let rms = (sum_sq / FRAME_SAMPLES as f32).sqrt();
             if rms < 0.0004 {
                 continue;
@@ -581,10 +814,12 @@ fn run_system_audio_thread(
     let _ = client.stop_stream();
 }
 
-/// Sessão ativa de captura de tela + áudio do sistema do usuário local.
+// ------------------------- Sessão de Captura -------------------------
+
 pub struct ScreenCapturer {
     control: Option<CaptureControl<CaptureHandler, anyhow::Error>>,
-    slot: Arc<FrameSlot>,
+    slot: Option<Arc<FrameSlot>>,
+    _preview_dec: Option<VideoDecoder>,
     pub preview: SharedFrame,
     pub force_keyframe: Arc<AtomicBool>,
     pub stopped: Arc<AtomicBool>,
@@ -606,20 +841,67 @@ impl ScreenCapturer {
         audio_tx: tokio_mpsc::UnboundedSender<Vec<u8>>,
         repaint: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
-        let preview: SharedFrame = Arc::new(Mutex::new(None));
         let force_keyframe = Arc::new(AtomicBool::new(true));
         let stopped = Arc::new(AtomicBool::new(false));
         let live_fps = Arc::new(AtomicU32::new(0));
-        let encoder_name = Arc::new(Mutex::new("GPU".to_string()));
-        let slot = Arc::new(FrameSlot::new());
         let (sw, sh) = source.dimensions();
         let (tw, th) = target_dims(
             sw.max(16) as usize,
             sh.max(16) as usize,
             preset.max_height() as usize,
         );
-        // Margem anti-jitter: 12ms para 60 FPS (evita derrubar quadros de monitores 60Hz para 30 FPS!),
-        // 28ms para 30 FPS. E deixamos o WGC entregar no ritmo natural do monitor (Default).
+
+        // 1) Se FFmpeg estiver instalado, usa o motor GPU (NVENC / AMF / Intel) para 60 FPS reais!
+        if crate::tools::ffmpeg_installed() {
+            let (enc, badge) = detect_ffmpeg_encoder();
+            if let Ok(child) = spawn_ffmpeg_capture(source, preset, enc) {
+                let preview_dec = VideoDecoder::spawn(0, repaint.clone());
+                let preview = preview_dec.frame.clone();
+                let preview_tx = preview_dec.tx.clone();
+                let stop_r = stopped.clone();
+                let fps_r = live_fps.clone();
+                let rp_r = repaint.clone();
+                let _ = std::thread::Builder::new()
+                    .name("covil-ffmpeg-cap".into())
+                    .spawn(move || {
+                        run_ffmpeg_reader_thread(
+                            child,
+                            tw as u16,
+                            th as u16,
+                            out_tx,
+                            preview_tx,
+                            stop_r,
+                            fps_r,
+                            rp_r,
+                        );
+                    });
+                if with_audio {
+                    let stop_a = stopped.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("covil-screen-audio".into())
+                        .spawn(move || run_system_audio_thread(audio_tx, stop_a));
+                }
+                return Ok(Self {
+                    control: None,
+                    slot: None,
+                    _preview_dec: Some(preview_dec),
+                    preview,
+                    force_keyframe,
+                    stopped,
+                    live_fps,
+                    encoder_name: Arc::new(Mutex::new(badge.to_string())),
+                    title: source.title().to_string(),
+                    preset,
+                    with_audio,
+                    width: tw as u16,
+                    height: th as u16,
+                });
+            }
+        }
+
+        // 2) Fallback automático (sem FFmpeg): WGC + OpenH264 multi-thread na CPU.
+        let preview: SharedFrame = Arc::new(Mutex::new(None));
+        let slot = Arc::new(FrameSlot::new());
         let min_interval = if preset.fps() >= 55 {
             Duration::from_millis(12)
         } else {
@@ -631,7 +913,6 @@ impl ScreenCapturer {
             stopped: stopped.clone(),
             repaint: repaint.clone(),
         };
-
         let control = match source {
             CaptureSource::Monitor { index, .. } => {
                 let mon = Monitor::from_index(*index)
@@ -666,42 +947,35 @@ impl ScreenCapturer {
             }
         };
 
-        // Thread dedicada de codificação H.264 (GPU NVENC/AMF/Intel com fallback automático para CPU).
         {
             let slot_e = slot.clone();
             let prev_e = preview.clone();
             let kf_e = force_keyframe.clone();
             let stop_e = stopped.clone();
             let fps_e = live_fps.clone();
-            let enc_e = encoder_name.clone();
             let rp_e = repaint.clone();
             let _ = std::thread::Builder::new()
                 .name("covil-video-enc".into())
                 .spawn(move || {
-                    run_encoder_thread(
-                        preset, slot_e, out_tx, prev_e, kf_e, stop_e, fps_e, enc_e, rp_e,
-                    );
+                    run_cpu_encoder_thread(preset, slot_e, out_tx, prev_e, kf_e, stop_e, fps_e, rp_e);
                 });
         }
-
-        // Thread dedicada de áudio do sistema (excluindo o próprio Covil).
         if with_audio {
             let stop_a = stopped.clone();
             let _ = std::thread::Builder::new()
                 .name("covil-screen-audio".into())
-                .spawn(move || {
-                    run_system_audio_thread(audio_tx, stop_a);
-                });
+                .spawn(move || run_system_audio_thread(audio_tx, stop_a));
         }
 
         Ok(Self {
             control: Some(control),
-            slot,
+            slot: Some(slot),
+            _preview_dec: None,
             preview,
             force_keyframe,
             stopped,
             live_fps,
-            encoder_name,
+            encoder_name: Arc::new(Mutex::new("CPU • H.264".into())),
             title: source.title().to_string(),
             preset,
             with_audio,
@@ -729,7 +1003,9 @@ impl ScreenCapturer {
 
     pub fn stop(&mut self) {
         self.stopped.store(true, Ordering::Relaxed);
-        self.slot.notify.notify_all();
+        if let Some(s) = &self.slot {
+            s.notify.notify_all();
+        }
         if let Some(ctrl) = self.control.take() {
             let _ = ctrl.stop();
         }
@@ -826,7 +1102,6 @@ impl VideoDecoder {
     }
 }
 
-/// Calcula dimensões pares (largura múltipla de 8 para SIMD) respeitando a altura máxima.
 pub fn target_dims(src_w: usize, src_h: usize, max_h: usize) -> (usize, usize) {
     let (w, h) = if src_h > max_h {
         let w = (src_w * max_h) / src_h.max(1);
@@ -839,55 +1114,6 @@ pub fn target_dims(src_w: usize, src_h: usize, max_h: usize) -> (usize, usize) {
     (w, h)
 }
 
-/// Passada única fundida: redimensionamento + conversão RGBA8 -> NV12 (para GPU NVENC/AMF/Intel).
-fn downscale_rgba_to_nv12(
-    src: &[u8],
-    sw: usize,
-    sh: usize,
-    dw: usize,
-    dh: usize,
-    dst: &mut Vec<u8>,
-) {
-    let y_len = dw * dh;
-    let total = y_len + dw * (dh / 2);
-    if dst.len() != total {
-        dst.resize(total, 128);
-    }
-    let (y_out, uv_out) = dst.split_at_mut(y_len);
-    let x_step = (sw << 16) / dw;
-    let y_step = (sh << 16) / dh;
-    let src_len = src.len();
-
-    for y in 0..dh {
-        let sy = (y * y_step) >> 16;
-        let srow = sy * sw * 4;
-        let yrow = y * dw;
-        let sample_uv = (y & 1) == 0;
-        let uvrow = (y >> 1) * dw;
-
-        for x in 0..dw {
-            let sx = (x * x_step) >> 16;
-            let si = srow + sx * 4;
-            if si + 3 >= src_len {
-                continue;
-            }
-            let r = src[si] as i32;
-            let g = src[si + 1] as i32;
-            let b = src[si + 2] as i32;
-            let luma = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-            y_out[yrow + x] = luma.clamp(0, 255) as u8;
-
-            if sample_uv && (x & 1) == 0 {
-                let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                uv_out[uvrow + x] = u.clamp(0, 255) as u8;
-                uv_out[uvrow + x + 1] = v.clamp(0, 255) as u8;
-            }
-        }
-    }
-}
-
-/// Passada única fundida: redimensionamento + conversão RGBA8 -> I420 (BT.601 inteiro rápido).
 #[allow(clippy::too_many_arguments)]
 fn downscale_rgba_to_i420(
     src: &[u8],
@@ -911,18 +1137,15 @@ fn downscale_rgba_to_i420(
     if v_out.len() != uv_len {
         v_out.resize(uv_len, 128);
     }
-
     let x_step = (sw << 16) / dw;
     let y_step = (sh << 16) / dh;
     let src_len = src.len();
-
     for y in 0..dh {
         let sy = (y * y_step) >> 16;
         let srow = sy * sw * 4;
         let yrow = y * dw;
         let sample_uv = (y & 1) == 0;
         let uvrow = (y >> 1) * uv_w;
-
         for x in 0..dw {
             let sx = (x * x_step) >> 16;
             let si = srow + sx * 4;
@@ -934,7 +1157,6 @@ fn downscale_rgba_to_i420(
             let b = src[si + 2] as i32;
             let luma = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
             y_out[yrow + x] = luma.clamp(0, 255) as u8;
-
             if sample_uv && (x & 1) == 0 {
                 let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
                 let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
@@ -946,7 +1168,6 @@ fn downscale_rgba_to_i420(
     }
 }
 
-/// Redimensionamento rápido de RGBA para prévia local.
 fn downscale_rgba(
     src: &[u8],
     sw: usize,

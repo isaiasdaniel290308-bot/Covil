@@ -46,6 +46,27 @@ pub fn deno_path() -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
+pub fn ffmpeg_path() -> Option<PathBuf> {
+    let p = tools_dir().join(exe("ffmpeg"));
+    if p.is_file() {
+        return Some(p);
+    }
+    // Se o usuário já tiver ffmpeg no PATH do sistema, usa direto!
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(exe("ffmpeg"));
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+pub fn ffmpeg_installed() -> bool {
+    ffmpeg_path().is_some()
+}
+
 pub fn installed() -> bool {
     ytdlp_path().is_some() && deno_path().is_some()
 }
@@ -166,21 +187,56 @@ fn write_exec(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+const FFMPEG_ZIP_URL: &str =
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
+
+fn install_ffmpeg_inner(
+    st: &Mutex<InstallState>,
+    repaint: &crate::client::Repaint,
+    base: f32,
+    span: f32,
+) -> Result<()> {
+    let dir = tools_dir();
+    std::fs::create_dir_all(&dir)?;
+    st.lock().message = "Baixando FFmpeg (motor GPU NVENC/AMF + DJ instantâneo)…".into();
+    repaint();
+    let data = download(FFMPEG_ZIP_URL, st, repaint, base, span * 0.85)?;
+    st.lock().message = "Extraindo ffmpeg.exe…".into();
+    repaint();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data))?;
+    let mut found = None;
+    for i in 0..archive.len() {
+        let f = archive.by_index(i)?;
+        if f.name().ends_with("/bin/ffmpeg.exe") || f.name() == "ffmpeg.exe" {
+            found = Some(i);
+            break;
+        }
+    }
+    let idx = found.ok_or_else(|| anyhow!("o pacote do FFmpeg não contém bin/ffmpeg.exe"))?;
+    let mut f = archive.by_index(idx)?;
+    let mut bin = Vec::new();
+    f.read_to_end(&mut bin)?;
+    write_exec(&dir.join(exe("ffmpeg")), &bin)?;
+    st.lock().progress = base + span;
+    repaint();
+    Ok(())
+}
+
 fn install(st: &Mutex<InstallState>, repaint: &crate::client::Repaint) -> Result<()> {
     if !supported() {
-        bail!("instalação automática só existe para Windows e Linux x64");
+        bail!("instalação automática só existe para Windows x64");
     }
     let dir = tools_dir();
     std::fs::create_dir_all(&dir)?;
 
     st.lock().message = "Baixando o yt-dlp…".into();
-    let y = download(YTDLP.url, st, repaint, 0.0, 0.25)?;
+    let y = download(YTDLP.url, st, repaint, 0.0, 0.15)?;
     st.lock().message = "Conferindo o yt-dlp…".into();
     verify(&y, &YTDLP)?;
     write_exec(&dir.join(exe("yt-dlp")), &y)?;
 
     st.lock().message = "Baixando o Deno (motor JavaScript)…".into();
-    let d = download(DENO.url, st, repaint, 0.25, 0.7)?;
+    let d = download(DENO.url, st, repaint, 0.15, 0.25)?;
     st.lock().message = "Conferindo o Deno…".into();
     verify(&d, &DENO)?;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(d))?;
@@ -190,8 +246,48 @@ fn install(st: &Mutex<InstallState>, repaint: &crate::client::Repaint) -> Result
     let mut bin = Vec::new();
     f.read_to_end(&mut bin)?;
     write_exec(&dir.join(exe("deno")), &bin)?;
+
+    if !ffmpeg_installed() {
+        install_ffmpeg_inner(st, repaint, 0.40, 0.60)?;
+    }
     st.lock().progress = 1.0;
     Ok(())
+}
+
+pub fn start_install_ffmpeg(st: Arc<Mutex<InstallState>>, repaint: crate::client::Repaint) {
+    {
+        let mut s = st.lock();
+        if s.busy {
+            return;
+        }
+        *s = InstallState {
+            busy: true,
+            progress: 0.0,
+            message: "Preparando download do FFmpeg…".into(),
+        };
+    }
+    std::thread::spawn(move || {
+        let r = install_ffmpeg_inner(&st, &repaint, 0.0, 1.0);
+        let mut s = st.lock();
+        s.busy = false;
+        s.message = match r {
+            Ok(()) => "Motor GPU (FFmpeg) instalado ✔ — pronto para 60 FPS!".into(),
+            Err(e) => format!("Falha ao baixar FFmpeg: {e:#}"),
+        };
+        drop(s);
+        repaint();
+    });
+}
+
+pub fn ffmpeg_command() -> Result<Command> {
+    let f = ffmpeg_path().ok_or_else(|| anyhow!("FFmpeg ainda não está instalado"))?;
+    let mut cmd = Command::new(f);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    Ok(cmd)
 }
 
 pub fn start_install(st: Arc<Mutex<InstallState>>, repaint: crate::client::Repaint) {
